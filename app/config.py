@@ -975,8 +975,13 @@ class ConfigNL(Config):
         "options": {"queue": QueueNamesNL.PERIODIC},
     }
 
-    # Picks up ebMS-level rejections (no async BerichtVerwerkResponse ever comes for those), at the same cadence as
-    # the unprocessed-envelope poll above.
+    # Messagebox notifications still in `sending` after this go to technical-failure (messagebox-no-result): the same
+    # 3 days as SENDING_NOTIFICATIONS_TIMEOUT_PERIOD for email and SMS. Read from the class, not current_app.config,
+    # since the tests run on the upstream Test config.
+    MESSAGEBOX_SENDING_TIMEOUT_PERIOD = 259200  # 3 days
+
+    # Picks up ebms-core's delivery failures (no async BerichtVerwerkResponse ever comes for those) and times out
+    # `sending` after MESSAGEBOX_SENDING_TIMEOUT_PERIOD, at the same cadence as the unprocessed-envelope poll above.
     BEAT_SCHEDULE["messagebox-check-sending-status"] = {
         "task": TaskNamesNL.MESSAGEBOX_CHECK_SENDING_STATUS,
         "schedule": crontab(minute=MESSAGEBOX_POLL_FREQUENCY),

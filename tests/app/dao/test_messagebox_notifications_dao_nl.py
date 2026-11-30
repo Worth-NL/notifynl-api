@@ -1,65 +1,70 @@
 from datetime import datetime, timedelta
 
 from app.dao.messagebox_notifications_dao_nl import (
-    dao_messagebox_notifications_sending_to_check,
+    dao_messagebox_notification_ids_sending_created_before,
+    dao_messagebox_notifications_by_reference,
     dao_messagebox_notifications_technical_failure_between,
 )
 from tests.app.db import create_notification, create_service, create_template
 
 
-def test_dao_messagebox_notifications_sending_to_check(notify_db_session):
+def test_dao_messagebox_notifications_by_reference(notify_db_session):
+    service = create_service()
+    messagebox_template = create_template(service=service, template_type="messagebox")
+    email_template = create_template(service=service, template_type="email")
+
+    match = create_notification(template=messagebox_template, status="sending", reference="ebms-1")
+    # another ebMS message
+    create_notification(template=messagebox_template, status="sending", reference="ebms-2")
+    # not messagebox
+    create_notification(template=email_template, status="sending", reference="ebms-1")
+
+    results = dao_messagebox_notifications_by_reference("ebms-1")
+
+    assert [n.id for n in results] == [match.id]
+    assert dao_messagebox_notifications_by_reference("unknown") == []
+
+
+def test_dao_messagebox_notification_ids_sending_created_before(notify_db_session):
     service = create_service()
     messagebox_template = create_template(service=service, template_type="messagebox")
     email_template = create_template(service=service, template_type="email")
 
     now = datetime.utcnow()
-    older_than = now - timedelta(minutes=5)
-    newer_than = now - timedelta(days=7)
-    sent = now - timedelta(minutes=30)
+    created_before = now - timedelta(hours=72)
 
-    def sending(template=messagebox_template, status="sending", reference="ebms-1", created_at=sent, updated_at=sent):
-        return create_notification(
-            template=template, status=status, reference=reference, created_at=created_at, updated_at=updated_at
-        )
+    def notification(template=messagebox_template, status="sending", created_at=now - timedelta(hours=73)):
+        return create_notification(template=template, status=status, created_at=created_at)
 
-    to_check = sending()
-    # not checked: sent to ebms-core too recently
-    sending(created_at=now, updated_at=now)
-    # not checked: older than the window (the stuck-sending alert covers it)
-    sending(created_at=now - timedelta(days=8), updated_at=now - timedelta(days=8))
-    # not checked: no ebMS message id to look up
-    sending(reference=None)
-    # not checked: not sending
-    sending(status="delivered")
+    timed_out = notification()
+    # no lower bound: stuck for weeks is picked up too
+    long_stuck = notification(created_at=now - timedelta(days=30))
+    # not yet past the timeout
+    notification(created_at=now - timedelta(hours=71))
+    # already settled
+    notification(status="delivered")
+    notification(status="technical-failure")
     # not messagebox
-    sending(template=email_template)
+    notification(template=email_template)
 
-    results = dao_messagebox_notifications_sending_to_check(older_than=older_than, newer_than=newer_than, limit=10)
+    results = dao_messagebox_notification_ids_sending_created_before(created_before, limit=10)
 
-    assert [n.id for n in results] == [to_check.id]
+    assert results == [long_stuck.id, timed_out.id]
 
 
-def test_dao_messagebox_notifications_sending_to_check_limits_oldest_first(notify_db_session):
+def test_dao_messagebox_notification_ids_sending_created_before_limits_oldest_first(notify_db_session):
     service = create_service()
     messagebox_template = create_template(service=service, template_type="messagebox")
     now = datetime.utcnow()
 
     oldest, middle, _newest = (
-        create_notification(
-            template=messagebox_template,
-            status="sending",
-            reference=f"ebms-{minutes}",
-            created_at=now - timedelta(minutes=minutes),
-            updated_at=now - timedelta(minutes=minutes),
-        )
-        for minutes in (60, 40, 20)
+        create_notification(template=messagebox_template, status="sending", created_at=now - timedelta(days=days))
+        for days in (6, 5, 4)
     )
 
-    results = dao_messagebox_notifications_sending_to_check(
-        older_than=now - timedelta(minutes=5), newer_than=now - timedelta(days=7), limit=2
-    )
+    results = dao_messagebox_notification_ids_sending_created_before(now - timedelta(hours=72), limit=2)
 
-    assert [n.id for n in results] == [oldest.id, middle.id]
+    assert results == [oldest.id, middle.id]
 
 
 def test_dao_messagebox_notifications_technical_failure_between(notify_db_session):

@@ -1,14 +1,15 @@
 from datetime import datetime, timedelta
 
 import pytest
-from ebms_adapter_client import EbmsConnectionError, EbmsNotFoundError
+from ebms_adapter_client import EbmsConnectionError
 from ebms_adapter_client.berichtenbox import ParsedBericht, ParsedBerichtenBatch
 from ebms_adapter_client.models import (
     DataSource,
     EbMSMessageStatus,
     Message,
+    MessageEvent,
+    MessageEventType,
     MessageProperties,
-    MessageStatus,
     Party,
 )
 from freezegun import freeze_time
@@ -38,6 +39,7 @@ from app.dao.templates_messagebox_dao import get_messagebox_template
 from app.messagebox.constants import (
     TECHNICAL_FAILURE_EBMS_DELIVERY_FAILED,
     TECHNICAL_FAILURE_EBMS_EXPIRED,
+    TECHNICAL_FAILURE_NO_RESULT,
     TECHNICAL_FAILURE_SEND_REJECTED,
 )
 from tests.app.db import create_notification, create_service
@@ -431,131 +433,189 @@ def sending_messagebox_notification(notify_db_session, notify_user):
     )
 
 
-def _mock_core_client_for_status(mocker, *, status=None, side_effect=None):
+def _mock_core_client_for_events(mocker, events=(), *, list_side_effect=None, process_side_effect=None):
     mocker.patch("app.celery.messagebox_scheduled_tasks.EbmsAdapterClientConfig")
     mock_core_client = mocker.Mock()
     mock_core_client.__enter__ = mocker.Mock(return_value=mock_core_client)
     mock_core_client.__exit__ = mocker.Mock(return_value=False)
-    if side_effect is not None:
-        mock_core_client.get_message_status.side_effect = side_effect
+    if list_side_effect is not None:
+        mock_core_client.list_unprocessed_message_events.side_effect = list_side_effect
     else:
-        mock_core_client.get_message_status.return_value = MessageStatus(status=status)
+        mock_core_client.list_unprocessed_message_events.return_value = list(events)
+    mock_core_client.process_message_event.side_effect = process_side_effect
     mocker.patch("app.celery.messagebox_scheduled_tasks.EbmsCoreClient", return_value=mock_core_client)
     return mock_core_client
 
 
 @pytest.mark.parametrize(
-    "ebms_status, detailed_status_code",
+    "event_type, detailed_status_code",
     [
-        (EbMSMessageStatus.DELIVERY_FAILED, TECHNICAL_FAILURE_EBMS_DELIVERY_FAILED),
-        (EbMSMessageStatus.EXPIRED, TECHNICAL_FAILURE_EBMS_EXPIRED),
+        (MessageEventType.FAILED, TECHNICAL_FAILURE_EBMS_DELIVERY_FAILED),
+        (MessageEventType.EXPIRED, TECHNICAL_FAILURE_EBMS_EXPIRED),
     ],
 )
-def test_messagebox_check_sending_status_fails_undeliverable_notification_and_queues_callback(
-    mocker, sending_messagebox_notification, ebms_status, detailed_status_code
+def test_messagebox_check_sending_status_fails_notification_on_ebms_failure_event_and_queues_callback(
+    mocker, sending_messagebox_notification, event_type, detailed_status_code
 ):
-    mock_core_client = _mock_core_client_for_status(mocker, status=ebms_status)
-    mock_callback = mocker.patch("app.celery.messagebox_scheduled_tasks.check_and_queue_callback_task")
+    mock_core_client = _mock_core_client_for_events(
+        mocker, [MessageEvent(message_id="ebms-message-1@ebms.notifynl.nl", type=event_type)]
+    )
+    mock_callback = mocker.patch("app.messagebox.failures.check_and_queue_callback_task")
 
     messagebox_check_sending_status()
 
-    mock_core_client.get_message_status.assert_called_once_with("ebms-message-1@ebms.notifynl.nl")
+    mock_core_client.list_unprocessed_message_events.assert_called_once_with(
+        event_types=[MessageEventType.FAILED, MessageEventType.EXPIRED], max_nr=500
+    )
     assert sending_messagebox_notification.status == NOTIFICATION_TECHNICAL_FAILURE
     assert sending_messagebox_notification.detailed_status_code == detailed_status_code
     # technical-failure is terminal for messagebox, so the BSN is no longer kept
     assert sending_messagebox_notification.to is None
     mock_callback.assert_called_once_with(sending_messagebox_notification)
+    mock_core_client.process_message_event.assert_called_once_with("ebms-message-1@ebms.notifynl.nl")
 
 
-@pytest.mark.parametrize(
-    "ebms_status",
-    [
-        EbMSMessageStatus.CREATED,  # ebms-core still delivering
-        EbMSMessageStatus.DELIVERED,  # accepted at ebMS level, waiting for the BerichtVerwerkResponse
-        EbMSMessageStatus.RECEIVED,  # unexpected for an outgoing message: logged, left alone
-    ],
-)
-def test_messagebox_check_sending_status_leaves_other_statuses_in_sending(
-    mocker, sending_messagebox_notification, ebms_status
+def test_messagebox_check_sending_status_leaves_notifications_without_a_failure_event_alone(
+    mocker, sending_messagebox_notification
 ):
-    _mock_core_client_for_status(mocker, status=ebms_status)
-    mock_callback = mocker.patch("app.celery.messagebox_scheduled_tasks.check_and_queue_callback_task")
+    mock_core_client = _mock_core_client_for_events(mocker)
+    mock_callback = mocker.patch("app.messagebox.failures.check_and_queue_callback_task")
 
     messagebox_check_sending_status()
 
     assert sending_messagebox_notification.status == NOTIFICATION_SENDING
     mock_callback.assert_not_called()
+    mock_core_client.process_message_event.assert_not_called()
 
 
-def test_messagebox_check_sending_status_skips_message_unknown_to_ebms_core(
+@pytest.mark.parametrize(
+    "event",
+    [
+        MessageEvent(message_id="ebms-message-unknown@ebms.notifynl.nl", type=MessageEventType.FAILED),
+        # the event_types filter keeps these out; marked processed all the same if one comes through
+        MessageEvent(message_id="ebms-message-1@ebms.notifynl.nl", type=MessageEventType.DELIVERED),
+    ],
+)
+def test_messagebox_check_sending_status_logs_an_unmatched_event_once_and_marks_it_processed(
+    mocker, sending_messagebox_notification, caplog, event
+):
+    mock_core_client = _mock_core_client_for_events(mocker, [event])
+    mock_callback = mocker.patch("app.messagebox.failures.check_and_queue_callback_task")
+
+    with caplog.at_level("WARNING"):
+        messagebox_check_sending_status()
+
+    assert sending_messagebox_notification.status == NOTIFICATION_SENDING
+    mock_callback.assert_not_called()
+    mock_core_client.process_message_event.assert_called_once_with(event.message_id)
+    assert len([r for r in caplog.records if "matches no messagebox notification" in r.message]) == 1
+
+
+def test_messagebox_check_sending_status_never_overwrites_a_settled_notification(
+    mocker, sending_messagebox_notification
+):
+    # Logius' result was processed before ebms-core's event was: the event is marked processed, nothing else.
+    sending_messagebox_notification.status = NOTIFICATION_DELIVERED
+    mock_core_client = _mock_core_client_for_events(
+        mocker, [MessageEvent(message_id="ebms-message-1@ebms.notifynl.nl", type=MessageEventType.EXPIRED)]
+    )
+    mock_callback = mocker.patch("app.messagebox.failures.check_and_queue_callback_task")
+
+    messagebox_check_sending_status()
+
+    assert sending_messagebox_notification.status == NOTIFICATION_DELIVERED
+    mock_callback.assert_not_called()
+    mock_core_client.process_message_event.assert_called_once_with("ebms-message-1@ebms.notifynl.nl")
+
+
+def test_messagebox_check_sending_status_stops_when_an_event_cannot_be_marked_processed(
     mocker, sending_messagebox_notification, sample_messagebox_template_for_check
 ):
     other = create_notification(
         template=sample_messagebox_template_for_check,
         status=NOTIFICATION_SENDING,
         reference="ebms-message-2@ebms.notifynl.nl",
-        created_at=datetime.utcnow() - timedelta(minutes=20),
-        updated_at=datetime.utcnow() - timedelta(minutes=20),
     )
-    mock_core_client = _mock_core_client_for_status(
+    mock_core_client = _mock_core_client_for_events(
         mocker,
-        side_effect=[
-            EbmsNotFoundError("not found", status_code=404),
-            MessageStatus(status=EbMSMessageStatus.DELIVERY_FAILED),
+        [
+            MessageEvent(message_id="ebms-message-1@ebms.notifynl.nl", type=MessageEventType.FAILED),
+            MessageEvent(message_id="ebms-message-2@ebms.notifynl.nl", type=MessageEventType.FAILED),
         ],
+        process_side_effect=EbmsConnectionError("unreachable"),
     )
-    mocker.patch("app.celery.messagebox_scheduled_tasks.check_and_queue_callback_task")
+    mocker.patch("app.messagebox.failures.check_and_queue_callback_task")
 
     messagebox_check_sending_status()
 
-    assert mock_core_client.get_message_status.call_count == 2
-    assert sending_messagebox_notification.status == NOTIFICATION_SENDING
-    assert other.status == NOTIFICATION_TECHNICAL_FAILURE
+    # the first is failed and comes back next run (failing it again is a no-op); the second waits for that run
+    assert sending_messagebox_notification.status == NOTIFICATION_TECHNICAL_FAILURE
+    assert other.status == NOTIFICATION_SENDING
+    mock_core_client.process_message_event.assert_called_once_with("ebms-message-1@ebms.notifynl.nl")
 
 
-def test_messagebox_check_sending_status_stops_when_ebms_core_is_unreachable(
-    mocker, sending_messagebox_notification, sample_messagebox_template_for_check
+def test_messagebox_check_sending_status_still_times_out_when_ebms_core_is_unreachable(
+    mocker, sample_messagebox_template_for_check
 ):
-    create_notification(
+    stuck = create_notification(
         template=sample_messagebox_template_for_check,
         status=NOTIFICATION_SENDING,
-        reference="ebms-message-2@ebms.notifynl.nl",
-        created_at=datetime.utcnow() - timedelta(minutes=20),
-        updated_at=datetime.utcnow() - timedelta(minutes=20),
+        created_at=datetime.utcnow() - timedelta(hours=73),
     )
-    mock_core_client = _mock_core_client_for_status(mocker, side_effect=EbmsConnectionError("unreachable"))
-    mock_callback = mocker.patch("app.celery.messagebox_scheduled_tasks.check_and_queue_callback_task")
+    _mock_core_client_for_events(mocker, list_side_effect=EbmsConnectionError("unreachable"))
+    mocker.patch("app.messagebox.failures.check_and_queue_callback_task")
 
     messagebox_check_sending_status()
 
-    mock_core_client.get_message_status.assert_called_once()
-    assert sending_messagebox_notification.status == NOTIFICATION_SENDING
-    mock_callback.assert_not_called()
+    assert stuck.status == NOTIFICATION_TECHNICAL_FAILURE
+    assert stuck.detailed_status_code == TECHNICAL_FAILURE_NO_RESULT
 
 
-def test_messagebox_check_sending_status_never_overwrites_a_settled_notification(
-    mocker, sending_messagebox_notification
+def test_messagebox_check_sending_status_times_out_sending_after_72_hours_and_queues_callback(
+    mocker, sample_messagebox_template_for_check
 ):
-    # The async Logius result was processed after the notification was selected but before its status was updated.
-    def settle_then_report_failure(_message_id):
-        sending_messagebox_notification.status = NOTIFICATION_DELIVERED
-        return MessageStatus(status=EbMSMessageStatus.EXPIRED)
+    now = datetime.utcnow()
 
-    _mock_core_client_for_status(mocker, side_effect=settle_then_report_failure)
-    mock_callback = mocker.patch("app.celery.messagebox_scheduled_tasks.check_and_queue_callback_task")
+    def sending(created_at, status=NOTIFICATION_SENDING):
+        return create_notification(template=sample_messagebox_template_for_check, status=status, created_at=created_at)
 
-    messagebox_check_sending_status()
-
-    assert sending_messagebox_notification.status == NOTIFICATION_DELIVERED
-    mock_callback.assert_not_called()
-
-
-def test_messagebox_check_sending_status_does_nothing_without_candidates(mocker, notify_db_session):
-    mock_client_class = mocker.patch("app.celery.messagebox_scheduled_tasks.EbmsCoreClient")
+    timed_out = sending(now - timedelta(hours=72, minutes=1))
+    # no lower bound: notifications stuck since before this check existed are cleaned up too
+    long_stuck = sending(now - timedelta(days=14))
+    waiting = sending(now - timedelta(hours=71))
+    settled = sending(now - timedelta(days=14), status=NOTIFICATION_DELIVERED)
+    _mock_core_client_for_events(mocker)
+    mock_callback = mocker.patch("app.messagebox.failures.check_and_queue_callback_task")
 
     messagebox_check_sending_status()
 
-    mock_client_class.assert_not_called()
+    for notification in (timed_out, long_stuck):
+        assert notification.status == NOTIFICATION_TECHNICAL_FAILURE
+        assert notification.detailed_status_code == TECHNICAL_FAILURE_NO_RESULT
+        assert notification.to is None
+    assert waiting.status == NOTIFICATION_SENDING
+    assert settled.status == NOTIFICATION_DELIVERED
+    assert sorted(call.args[0].id for call in mock_callback.call_args_list) == sorted([timed_out.id, long_stuck.id])
+
+
+def test_messagebox_check_sending_status_prefers_the_ebms_failure_over_the_timeout(
+    mocker, sample_messagebox_template_for_check
+):
+    stuck = create_notification(
+        template=sample_messagebox_template_for_check,
+        status=NOTIFICATION_SENDING,
+        reference="ebms-message-3@ebms.notifynl.nl",
+        created_at=datetime.utcnow() - timedelta(days=5),
+    )
+    _mock_core_client_for_events(
+        mocker, [MessageEvent(message_id="ebms-message-3@ebms.notifynl.nl", type=MessageEventType.EXPIRED)]
+    )
+    mock_callback = mocker.patch("app.messagebox.failures.check_and_queue_callback_task")
+
+    messagebox_check_sending_status()
+
+    assert stuck.detailed_status_code == TECHNICAL_FAILURE_EBMS_EXPIRED
+    mock_callback.assert_called_once_with(stuck)
 
 
 @pytest.fixture
@@ -600,7 +660,7 @@ def test_messagebox_alert_technical_failures_alerts_once_on_last_hours_failures(
     _technical_failure(
         template, datetime(2026, 11, 27, 12, 0), detailed_status_code=TECHNICAL_FAILURE_EBMS_DELIVERY_FAILED
     )
-    messagebox_scheduled_tasks.current_app.config["SEND_ZENDESK_ALERTS_ENABLED"] = True
+    mocker.patch.dict(messagebox_scheduled_tasks.current_app.config, {"SEND_ZENDESK_ALERTS_ENABLED": True})
     mock_zendesk = mocker.patch("app.celery.messagebox_scheduled_tasks.zendesk_client.send_ticket_to_zendesk")
 
     messagebox_alert_technical_failures()
@@ -613,6 +673,7 @@ def test_messagebox_alert_technical_failures_alerts_once_on_last_hours_failures(
         ticket.message
     )
     assert "'unknown' means Logius answered with a status Notify doesn't recognise" in ticket.message
+    assert "messagebox-no-result got no result from Logius within 72 hours" in ticket.message
     assert f"Notifications: {sorted(str(n.id) for n in (rejected, expired, team))}" in ticket.message
     assert f"sent with a team key to Logius pre-production: {[str(team.id)]}" in ticket.message
 
@@ -624,7 +685,7 @@ def test_messagebox_alert_technical_failures_names_no_team_keys_when_there_are_n
         datetime(2026, 11, 27, 11, 30),
         detailed_status_code=TECHNICAL_FAILURE_SEND_REJECTED,
     )
-    messagebox_scheduled_tasks.current_app.config["SEND_ZENDESK_ALERTS_ENABLED"] = True
+    mocker.patch.dict(messagebox_scheduled_tasks.current_app.config, {"SEND_ZENDESK_ALERTS_ENABLED": True})
     mock_zendesk = mocker.patch("app.celery.messagebox_scheduled_tasks.zendesk_client.send_ticket_to_zendesk")
 
     messagebox_alert_technical_failures()
@@ -639,7 +700,7 @@ def test_messagebox_alert_technical_failures_logs_without_zendesk(mocker, messag
         datetime(2026, 11, 27, 11, 30),
         detailed_status_code=TECHNICAL_FAILURE_SEND_REJECTED,
     )
-    messagebox_scheduled_tasks.current_app.config["SEND_ZENDESK_ALERTS_ENABLED"] = False
+    mocker.patch.dict(messagebox_scheduled_tasks.current_app.config, {"SEND_ZENDESK_ALERTS_ENABLED": False})
     mock_zendesk = mocker.patch("app.celery.messagebox_scheduled_tasks.zendesk_client.send_ticket_to_zendesk")
 
     with caplog.at_level("ERROR"):
@@ -651,7 +712,7 @@ def test_messagebox_alert_technical_failures_logs_without_zendesk(mocker, messag
 
 @freeze_time("2026-11-27 12:00:30")
 def test_messagebox_alert_technical_failures_sends_nothing_without_failures(mocker, messagebox_notification):
-    messagebox_scheduled_tasks.current_app.config["SEND_ZENDESK_ALERTS_ENABLED"] = True
+    mocker.patch.dict(messagebox_scheduled_tasks.current_app.config, {"SEND_ZENDESK_ALERTS_ENABLED": True})
     mock_zendesk = mocker.patch("app.celery.messagebox_scheduled_tasks.zendesk_client.send_ticket_to_zendesk")
 
     messagebox_alert_technical_failures()
@@ -671,7 +732,7 @@ def test_messagebox_alert_technical_failures_names_a_sample_of_many_failures(moc
         )
         for minute in (10, 20, 30)
     ]
-    messagebox_scheduled_tasks.current_app.config["SEND_ZENDESK_ALERTS_ENABLED"] = True
+    mocker.patch.dict(messagebox_scheduled_tasks.current_app.config, {"SEND_ZENDESK_ALERTS_ENABLED": True})
     mock_zendesk = mocker.patch("app.celery.messagebox_scheduled_tasks.zendesk_client.send_ticket_to_zendesk")
 
     with caplog.at_level("ERROR"):
@@ -696,7 +757,7 @@ def test_check_if_messagebox_still_pending_leaves_technical_failures_to_their_ow
         datetime(2026, 11, 27, 11, 30),
         detailed_status_code=TECHNICAL_FAILURE_SEND_REJECTED,
     )
-    messagebox_scheduled_tasks.current_app.config["SEND_ZENDESK_ALERTS_ENABLED"] = True
+    mocker.patch.dict(messagebox_scheduled_tasks.current_app.config, {"SEND_ZENDESK_ALERTS_ENABLED": True})
     mock_zendesk = mocker.patch("app.celery.messagebox_scheduled_tasks.zendesk_client.send_ticket_to_zendesk")
 
     check_if_messagebox_still_pending()

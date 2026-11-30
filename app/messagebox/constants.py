@@ -10,8 +10,9 @@ CPA_PURPOSES = (CPA_PURPOSE_LIVE, CPA_PURPOSE_TEAM)
 # MijnOverheid Berichtenbox"); a CPA for another process names other actions.
 BERICHTENBOX_PROCESS = "MijnOverheid_BB_R"
 
-# detailed_status_code of a messagebox notification in technical-failure, i.e. never accepted by Logius. The service
-# gets a callback for each, so it can fall back to another channel; check_if_messagebox_still_pending alerts us.
+# detailed_status_code of a messagebox notification in technical-failure: never accepted by Logius, or no result from
+# it in time. The service gets a callback for each, so it can fall back to another channel;
+# messagebox_alert_technical_failures alerts us.
 # Rejected before it left ebms-core, e.g. XML failing the Berichtenbox constraints or no CPA selected: a bug or
 # misconfiguration on our side.
 TECHNICAL_FAILURE_SEND_REJECTED = "messagebox-send-rejected"
@@ -21,3 +22,6 @@ TECHNICAL_FAILURE_SEND_RETRIES_EXHAUSTED = "messagebox-send-retries-exhausted"
 TECHNICAL_FAILURE_EBMS_DELIVERY_FAILED = "ebms-delivery-failed"
 # ebms-core kept retrying until the ebMS TimeToLive passed.
 TECHNICAL_FAILURE_EBMS_EXPIRED = "ebms-expired"
+# Still in `sending` after ConfigNL.MESSAGEBOX_SENDING_TIMEOUT_PERIOD: ebms-core reported no failure, but Logius
+# never sent its BerichtVerwerkResponse either.
+TECHNICAL_FAILURE_NO_RESULT = "messagebox-no-result"

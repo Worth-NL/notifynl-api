@@ -2,32 +2,37 @@ import logging
 from collections import Counter
 from datetime import datetime, timedelta
 
-from ebms_adapter_client import EbmsAdapterClientConfig, EbmsAdapterError, EbMSMessageStatus, EbmsNotFoundError
+from ebms_adapter_client import EbmsAdapterClientConfig, EbmsAdapterError
 from ebms_adapter_client.berichtenbox import parse_berichten_verwerk_response
 from ebms_adapter_client.client import EbmsAdapterClient as EbmsCoreClient
+from ebms_adapter_client.models import MessageEvent, MessageEventType
 from flask import current_app
 from notifications_utils.clients.zendesk.zendesk_client import NotifySupportTicket, NotifyTicketType
 
 from app import notify_celery, zendesk_client
 from app.celery.process_messagebox_client_response_tasks import process_messagebox_client_response
-from app.config import QueueNamesNL, TaskNamesNL
+from app.config import ConfigNL, QueueNamesNL, TaskNamesNL
 from app.constants import (
     KEY_TYPE_TEAM,
     NOTIFICATION_CREATED,
     NOTIFICATION_PENDING_VIRUS_CHECK,
     NOTIFICATION_TECHNICAL_FAILURE,
 )
-from app.dao import notifications_dao
 from app.dao.messagebox_notifications_dao_nl import (
-    dao_messagebox_notifications_sending_to_check,
+    dao_messagebox_notification_ids_sending_created_before,
+    dao_messagebox_notifications_by_reference,
     dao_messagebox_notifications_technical_failure_between,
 )
 from app.dao.notifications_dao import (
     dao_messagebox_notifications_still_pending,
     dao_messagebox_notifications_stuck_sending,
 )
-from app.messagebox.constants import TECHNICAL_FAILURE_EBMS_DELIVERY_FAILED, TECHNICAL_FAILURE_EBMS_EXPIRED
-from app.notifications.notifications_ses_callback import check_and_queue_callback_task
+from app.messagebox.constants import (
+    TECHNICAL_FAILURE_EBMS_DELIVERY_FAILED,
+    TECHNICAL_FAILURE_EBMS_EXPIRED,
+    TECHNICAL_FAILURE_NO_RESULT,
+)
+from app.messagebox.failures import fail_messagebox_notification
 from app.otel_metrics.messagebox_nl import record_envelope_fetch_parse_failure
 
 MESSAGEBOX_STATUS_DELIVERED = "10"
@@ -235,7 +240,7 @@ def check_if_messagebox_still_pending(max_minutes_ago_to_check: int = 60, max_ho
 MESSAGEBOX_TECHNICAL_FAILURE_ALERT_MAX_IDS = 50
 
 
-def _sample_ids(ids):
+def _sample_ids(ids: list[str]) -> str:
     sample = sorted(ids)[:MESSAGEBOX_TECHNICAL_FAILURE_ALERT_MAX_IDS]
     if len(ids) > len(sample):
         return f"{sample} (first {len(sample)} of {len(ids)})"
@@ -243,7 +248,7 @@ def _sample_ids(ids):
 
 
 @notify_celery.task(name=TaskNamesNL.MESSAGEBOX_ALERT_TECHNICAL_FAILURES)
-def messagebox_alert_technical_failures():
+def messagebox_alert_technical_failures() -> None:
     """One Zendesk ticket for the messagebox notifications that moved to
     technical-failure in the previous whole hour. The service falls back to
     another channel (e.g. a letter), so the citizen still gets the message, but
@@ -252,7 +257,9 @@ def messagebox_alert_technical_failures():
     notification, since a bug fails every message.
 
     Runs on the hour (its own beat entry), and the window ends at the start of
-    the current hour, so every failure falls in exactly one window."""
+    the current hour, so every failure falls in exactly one window. There's no
+    catch-up: a skipped run drops that hour's failures, and a later change to
+    `updated_at` reports a failure again. Acceptable for an alert."""
     end = datetime.utcnow().replace(minute=0, second=0, microsecond=0)
     start = end - timedelta(hours=1)
     failed = dao_messagebox_notifications_technical_failure_between(start, end)
@@ -267,8 +274,9 @@ def messagebox_alert_technical_failures():
         f"{end:%H:%M} UTC. Services with a delivery-status callback were told, so they can fall back to another "
         "channel. This needs investigation: it points at a bug or a misconfiguration (CPA, ebms-adapter).\n\n"
         f"By cause: {dict(sorted(counts_by_code.items()))}\n"
-        "messagebox-send-* and ebms-* never reached Logius. 'unknown' means Logius answered with a status Notify "
-        "doesn't recognise.\n\n"
+        "messagebox-send-* and ebms-* never reached Logius. messagebox-no-result got no result from Logius within "
+        f"{ConfigNL.MESSAGEBOX_SENDING_TIMEOUT_PERIOD // 3600} hours. 'unknown' means Logius answered with a status "
+        "Notify doesn't recognise.\n\n"
         f"Notifications: {_sample_ids(notification_ids)}"
     )
     # Team-key notifications went to Logius pre-production (app/messagebox/contract_nl.py): no citizen is affected.
@@ -297,101 +305,119 @@ def messagebox_alert_technical_failures():
         zendesk_client.send_ticket_to_zendesk(ticket)  # type: ignore[attr-defined]
 
 
-# ebms-core statuses of our own outgoing message that mean it will never reach Logius: the counterparty rejected it
-# at ebMS level (e.g. an unknown CPAId), or ebms-core gave up retrying before its TimeToLive. Logius then never sends
-# a BerichtVerwerkResponse, so messagebox_process_unprocessed_messages can't settle the notification.
-EBMS_DELIVERY_FAILURE_STATUS_CODES = {
-    EbMSMessageStatus.DELIVERY_FAILED: TECHNICAL_FAILURE_EBMS_DELIVERY_FAILED,
-    EbMSMessageStatus.EXPIRED: TECHNICAL_FAILURE_EBMS_EXPIRED,
+# ebms-core's events for our own outgoing messages that will never reach Logius: the counterparty rejected it at ebMS
+# level (e.g. an unknown CPAId), or ebms-core gave up retrying before the ebMS TimeToLive. Logius then never sends a
+# BerichtVerwerkResponse, so messagebox_process_unprocessed_messages can't settle the notification. These are local
+# ebms-core records, no round trip to Logius (unlike get_message_status, see ADR 0013). ebms-core only stores them
+# with eventListener.type=DAO (notifynl-charts-private); without it the list is always empty.
+EBMS_FAILURE_EVENT_STATUS_CODES = {
+    MessageEventType.FAILED: TECHNICAL_FAILURE_EBMS_DELIVERY_FAILED,
+    MessageEventType.EXPIRED: TECHNICAL_FAILURE_EBMS_EXPIRED,
 }
-# Still being delivered by ebms-core, or accepted at ebMS level and waiting for Logius' async BerichtVerwerkResponse.
-EBMS_IN_PROGRESS_STATUSES = {EbMSMessageStatus.CREATED, EbMSMessageStatus.DELIVERED}
-
-MESSAGEBOX_CHECK_SENDING_STATUS_MIN_AGE = timedelta(minutes=5)
-MESSAGEBOX_CHECK_SENDING_STATUS_MAX_AGE = timedelta(days=7)
-MESSAGEBOX_CHECK_SENDING_STATUS_BATCH_SIZE = 500
+# Per run. Each event is marked processed once handled, so a backlog drains over the next runs.
+MESSAGEBOX_EBMS_FAILURE_EVENTS_BATCH_SIZE = 500
+MESSAGEBOX_SENDING_TIMEOUT_BATCH_SIZE = 500
 
 
 @notify_celery.task(name=TaskNamesNL.MESSAGEBOX_CHECK_SENDING_STATUS, early_log_level=logging.DEBUG)
-def messagebox_check_sending_status():
-    """Asks ebms-core for the delivery status of each messagebox notification
-    still in `sending`, and moves the ones ebms-core couldn't deliver to
-    technical-failure, with a service callback.
+def messagebox_check_sending_status() -> None:
+    """Moves messagebox notifications in `sending` that will never get a result from Logius to technical-failure,
+    with a service callback, so the service can fall back to another channel, and their BSN is purged (ADR 0015):
+    1. the ones ebms-core reports it couldn't deliver (its FAILED and EXPIRED events);
+    2. anything else still in `sending` after ConfigNL.MESSAGEBOX_SENDING_TIMEOUT_PERIOD, whatever the reason.
 
-    Without this, an ebMS-level rejection leaves the notification in `sending`
-    forever: the only other way out is Logius' async BerichtVerwerkResponse
-    (messagebox_process_unprocessed_messages), which never comes for a message
-    Logius didn't accept. technical-failure rather than permanent-failure: the
-    cause is the delivery chain (CPA, certificate, endpoint), not the
-    recipient, so the service may send it again once that's fixed."""
-    now = datetime.utcnow()
-    notifications = dao_messagebox_notifications_sending_to_check(
-        older_than=now - MESSAGEBOX_CHECK_SENDING_STATUS_MIN_AGE,
-        newer_than=now - MESSAGEBOX_CHECK_SENDING_STATUS_MAX_AGE,
-        limit=MESSAGEBOX_CHECK_SENDING_STATUS_BATCH_SIZE,
-    )
-    if not notifications:
-        return
+    The events go first, so a notification that's both gets the more precise cause. technical-failure rather than
+    permanent-failure: the cause is the delivery chain (CPA, certificate, endpoint), not the recipient, so the
+    service may send it again once that's fixed."""
+    _fail_notifications_from_ebms_failure_events()
+    _time_out_sending_notifications()
 
+
+def _fail_notifications_from_ebms_failure_events() -> None:
     config = EbmsAdapterClientConfig(base_url=current_app.config["EBMS_ADAPTER_URL"])
-    failed = 0
     with EbmsCoreClient(config) as core_client:
-        for notification in notifications:
-            extra = {"notification_id": str(notification.id), "ebms_message_id": notification.reference}
+        try:
+            events = core_client.list_unprocessed_message_events(
+                event_types=list(EBMS_FAILURE_EVENT_STATUS_CODES), max_nr=MESSAGEBOX_EBMS_FAILURE_EVENTS_BATCH_SIZE
+            )
+        except EbmsAdapterError:
+            current_app.logger.exception("Couldn't list ebms-core's delivery failure events, will retry next run")
+            return
+
+        failed = 0
+        for event in events:
+            failed += _fail_notifications_for_ebms_event(event)
             try:
-                ebms_status = core_client.get_message_status(notification.reference).status
-            except EbmsNotFoundError:
-                current_app.logger.warning(
-                    "ebms-core doesn't know message %s of messagebox notification %s",
-                    notification.reference,
-                    notification.id,
-                    extra=extra,
-                )
-                continue
+                core_client.process_message_event(event.message_id)
             except EbmsAdapterError:
-                # ebms-core unreachable or failing: stop here instead of hammering it, the next run tries again.
+                # The next run sees the event again; failing the same notification twice is a no-op.
                 current_app.logger.exception(
-                    "Couldn't get the ebms-core status of messagebox notification %s, will retry next run",
-                    notification.id,
-                    extra=extra,
+                    "Couldn't mark ebms-core event for message %s processed, will retry next run",
+                    event.message_id,
+                    extra={"ebms_message_id": event.message_id, "ebms_event_type": event.type},
                 )
                 break
 
-            if ebms_status in EBMS_IN_PROGRESS_STATUSES:
-                continue
+    if events:
+        current_app.logger.info(
+            "Messagebox ebms-core delivery failure events: %s received, %s notification(s) moved to %s",
+            len(events),
+            failed,
+            NOTIFICATION_TECHNICAL_FAILURE,
+            extra={"number_of_events": len(events), "number_failed": failed},
+        )
 
-            detailed_status_code = EBMS_DELIVERY_FAILURE_STATUS_CODES.get(ebms_status)
-            if detailed_status_code is None:
-                current_app.logger.warning(
-                    "Unexpected ebms-core status %s for messagebox notification %s, leaving it in sending",
-                    ebms_status,
-                    notification.id,
-                    extra={**extra, "ebms_status": ebms_status},
-                )
-                continue
 
-            # update_notification_status_by_id only moves a notification that's still in a pre-callback status, so a
-            # result processed by messagebox_process_unprocessed_messages in the meantime is never overwritten.
-            updated = notifications_dao.update_notification_status_by_id(
-                notification.id, NOTIFICATION_TECHNICAL_FAILURE, detailed_status_code=detailed_status_code
-            )
-            if not updated:
-                continue
+def _fail_notifications_for_ebms_event(event: MessageEvent) -> int:
+    """Fails the notifications sent as this ebMS message and returns how many moved. An event that matches nothing is
+    logged here once: the caller marks it processed either way, so it never comes back."""
+    extra = {"ebms_message_id": event.message_id, "ebms_event_type": event.type}
+    detailed_status_code = EBMS_FAILURE_EVENT_STATUS_CODES.get(event.type)
+    notifications = dao_messagebox_notifications_by_reference(event.message_id) if detailed_status_code else []
+    if not detailed_status_code or not notifications:
+        current_app.logger.warning(
+            "ebms-core %s event for message %s matches no messagebox notification, marking it processed",
+            event.type,
+            event.message_id,
+            extra=extra,
+        )
+        return 0
 
-            failed += 1
-            current_app.logger.warning(
-                "Messagebox notification %s not delivered by ebms-core (%s), moved to %s",
-                notification.id,
-                ebms_status,
-                NOTIFICATION_TECHNICAL_FAILURE,
-                extra={**extra, "ebms_status": ebms_status, "detailed_status_code": detailed_status_code},
-            )
-            check_and_queue_callback_task(updated)
+    failed = 0
+    for notification in notifications:
+        # None if the notification already moved on, e.g. Logius' result was processed first: never overwritten.
+        if fail_messagebox_notification(notification.id, detailed_status_code) is None:
+            continue
+        failed += 1
+        current_app.logger.warning(
+            "Messagebox notification %s not delivered by ebms-core (%s), moved to %s",
+            notification.id,
+            event.type,
+            NOTIFICATION_TECHNICAL_FAILURE,
+            extra={**extra, "notification_id": str(notification.id), "detailed_status_code": detailed_status_code},
+        )
+    return failed
 
-    current_app.logger.info(
-        "Messagebox sending status check: %s checked, %s moved to %s",
-        len(notifications),
-        failed,
-        NOTIFICATION_TECHNICAL_FAILURE,
-        extra={"number_of_notifications": len(notifications), "number_failed": failed},
+
+def _time_out_sending_notifications() -> None:
+    created_before = datetime.utcnow() - timedelta(seconds=ConfigNL.MESSAGEBOX_SENDING_TIMEOUT_PERIOD)
+    notification_ids = dao_messagebox_notification_ids_sending_created_before(
+        created_before, limit=MESSAGEBOX_SENDING_TIMEOUT_BATCH_SIZE
     )
+    timed_out = [
+        str(notification_id)
+        for notification_id in notification_ids
+        if fail_messagebox_notification(notification_id, TECHNICAL_FAILURE_NO_RESULT) is not None
+    ]
+    if timed_out:
+        current_app.logger.warning(
+            "%s messagebox notification(s) got no result from Logius within %s hours, moved to %s",
+            len(timed_out),
+            ConfigNL.MESSAGEBOX_SENDING_TIMEOUT_PERIOD // 3600,
+            NOTIFICATION_TECHNICAL_FAILURE,
+            extra={
+                "number_of_notifications": len(timed_out),
+                "notification_ids": timed_out,
+                "detailed_status_code": TECHNICAL_FAILURE_NO_RESULT,
+            },
+        )
