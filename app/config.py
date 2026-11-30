@@ -846,6 +846,7 @@ class TaskNamesNL(TaskNames):
     CHECK_LETTERS_STUCK_SENDING = "check-letters-stuck-sending"
     CHECK_PROVIDER_LETTERS_IN_TECHNICAL_FAILURE = "check-provider-letters-in-technical-failure"
     PROCESS_LETTER_PROVIDER_STATUS = "process-letter-provider-status"
+    REPLAY_CREATED_NOTIFICATIONS = "replay-created-notifications-nl"
     # Precompiled letters submitted as multiple PDFs, merged into one letter before delivery -
     # own dedicated task flow, parallel to (and independent of) the single-PDF SCAN_FILE/
     # SANITISE_LETTER/PROCESS_VIRUS_SCAN_* flow above.
@@ -973,10 +974,18 @@ class ConfigNL(Config):
         "options": {"queue": QueueNamesNL.PERIODIC},
     }
 
+    # Same schedule, NL task: re-sends a notification at most once an hour and never deletes it when the enqueue
+    # fails (app/celery/scheduled_tasks_nl.py). A new dict, because BEAT_SCHEDULE shares its entries with Config's.
+    BEAT_SCHEDULE["replay-created-notifications"] = {
+        **BEAT_SCHEDULE["replay-created-notifications"],
+        "task": TaskNamesNL.REPLAY_CREATED_NOTIFICATIONS,
+    }
+
     CELERY_IMPORTS = Config.CELERY["imports"] + [
         "app.celery.messagebox_tasks",
         "app.celery.messagebox_scheduled_tasks",
         "app.celery.letter_provider_tasks",
+        "app.celery.scheduled_tasks_nl",
     ]
 
     # Workers exit on a lost broker connection instead of reconnecting in-process, so Kubernetes restarts them.

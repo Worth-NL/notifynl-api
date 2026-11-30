@@ -9,17 +9,24 @@ from notifications_utils.clients.zendesk.zendesk_client import (
     NotifyTicketType,
 )
 from notifications_utils.testing.comparisons import RestrictedAny
+from redis.exceptions import RedisError
 
+from app import redis_store
+from app.celery.letters_pdf_tasks import get_pdf_for_templated_letter
+from app.celery.provider_tasks import deliver_email, deliver_sms
 from app.celery.scheduled_tasks import (
     check_if_letters_still_pending_virus_check,
     generate_sms_delivery_stats,
 )
+from app.celery.scheduled_tasks_nl import REPLAY_INTERVAL_SECONDS, replay_created_notifications_nl
 from app.config import QueueNames, TaskNames
 from app.constants import (
+    KEY_TYPE_TEST,
     NOTIFICATION_DELIVERED,
     NOTIFICATION_PENDING_VIRUS_CHECK,
 )
 from app.dao.notifications_dao import BandedSlowProviderDeliveryReport, SlowProviderDeliveryReport
+from app.models import Notification
 from app.otel_metrics.notification import (
     _undelivered_notification_age as notification_undelivered_notification_age_metric,
 )
@@ -46,8 +53,9 @@ from app.otel_metrics.provider import (
 )
 from tests.app.db import (
     create_notification,
+    create_template,
 )
-from tests.conftest import set_config
+from tests.conftest import _with_message_group_id, set_config
 
 
 @freeze_time("2019-05-30 14:00:00")
@@ -615,4 +623,163 @@ def test_generate_sms_delivery_stats(slow_delivery_config_option, expect_check_s
             ),
         ),
         key=lambda c: sorted(c.args[1].items()),
+    )
+
+
+class FakeRedis:
+    """The raw redis client calls the NL replay makes: SET with EX/NX, and DEL."""
+
+    def __init__(self):
+        self.keys = {}
+        self.expiry = {}
+
+    def set(self, key, value, ex=None, nx=False):
+        if nx and key in self.keys:
+            return None
+        self.keys[key] = value
+        self.expiry[key] = ex
+        return True
+
+    def delete(self, key):
+        self.keys.pop(key, None)
+
+
+@pytest.fixture
+def replay_redis(mocker):
+    fake = FakeRedis()
+    mocker.patch.object(redis_store, "active", True)
+    mocker.patch.object(redis_store, "redis_store", fake)
+    return fake
+
+
+@pytest.fixture
+def old_created_notifications(sample_service):
+    older_than = timedelta(hours=1, minutes=15)
+    sms_template = create_template(service=sample_service, template_type="sms")
+    email_template = create_template(service=sample_service, template_type="email")
+    old_sms = create_notification(template=sms_template, created_at=datetime.utcnow() - older_than, status="created")
+    old_email = create_notification(
+        template=email_template, created_at=datetime.utcnow() - older_than, status="created"
+    )
+    # not to be re-sent: already sent, or too recent
+    create_notification(template=sms_template, created_at=datetime.utcnow() - older_than, status="sending")
+    create_notification(template=email_template, created_at=datetime.utcnow() - older_than, status="delivered")
+    create_notification(template=sms_template, created_at=datetime.utcnow(), status="created")
+    return old_sms, old_email
+
+
+def test_replay_created_notifications_nl_resends_old_created_notifications(
+    sample_service, old_created_notifications, mock_celery_task
+):
+    old_sms, old_email = old_created_notifications
+    with _with_message_group_id(deliver_email, str(sample_service.id)):
+        email_delivery_queue = mock_celery_task(deliver_email)
+    with _with_message_group_id(deliver_sms, str(sample_service.id)):
+        sms_delivery_queue = mock_celery_task(deliver_sms)
+
+    replay_created_notifications_nl()
+
+    email_delivery_queue.assert_called_once_with(
+        [str(old_email.id)], queue=QueueNames.SEND_EMAIL, MessageGroupId=str(sample_service.id)
+    )
+    sms_delivery_queue.assert_called_once_with(
+        [str(old_sms.id)], queue=QueueNames.SEND_SMS, MessageGroupId=str(sample_service.id)
+    )
+
+
+def test_replay_created_notifications_nl_sends_test_key_notifications_to_research_mode(
+    sample_email_template, mock_celery_task
+):
+    notification = create_notification(
+        template=sample_email_template,
+        created_at=datetime.utcnow() - timedelta(hours=2),
+        status="created",
+        key_type=KEY_TYPE_TEST,
+    )
+    email_delivery_queue = mock_celery_task(deliver_email)
+
+    replay_created_notifications_nl()
+
+    email_delivery_queue.assert_called_once_with(
+        [str(notification.id)], queue=QueueNames.RESEARCH_MODE, MessageGroupId=str(notification.service_id)
+    )
+
+
+def test_replay_created_notifications_nl_resends_a_notification_at_most_once_an_hour(
+    old_created_notifications, mock_celery_task, replay_redis
+):
+    old_sms, old_email = old_created_notifications
+    email_delivery_queue = mock_celery_task(deliver_email)
+    sms_delivery_queue = mock_celery_task(deliver_sms)
+
+    replay_created_notifications_nl()
+    replay_created_notifications_nl()  # the next run, 15 minutes later
+
+    assert email_delivery_queue.call_count == 1
+    assert sms_delivery_queue.call_count == 1
+    assert replay_redis.expiry == {
+        f"replayed-notification-{old_sms.id}": REPLAY_INTERVAL_SECONDS,
+        f"replayed-notification-{old_email.id}": REPLAY_INTERVAL_SECONDS,
+    }
+
+
+def test_replay_created_notifications_nl_resends_once_the_hour_has_passed(
+    old_created_notifications, mock_celery_task, replay_redis
+):
+    email_delivery_queue = mock_celery_task(deliver_email)
+    mock_celery_task(deliver_sms)
+
+    replay_created_notifications_nl()
+    replay_redis.keys.clear()  # the markers expired
+    replay_created_notifications_nl()
+
+    assert email_delivery_queue.call_count == 2
+
+
+def test_replay_created_notifications_nl_resends_without_the_limit_when_redis_fails(
+    old_created_notifications, mock_celery_task, mocker
+):
+    mocker.patch.object(redis_store, "active", True)
+    mocker.patch.object(redis_store, "redis_store", mocker.Mock(set=mocker.Mock(side_effect=RedisError("down"))))
+    email_delivery_queue = mock_celery_task(deliver_email)
+    sms_delivery_queue = mock_celery_task(deliver_sms)
+
+    replay_created_notifications_nl()
+    replay_created_notifications_nl()
+
+    assert email_delivery_queue.call_count == 2
+    assert sms_delivery_queue.call_count == 2
+
+
+def test_replay_created_notifications_nl_keeps_the_notification_when_the_enqueue_fails(
+    sample_email_template, mocker, replay_redis
+):
+    notification = create_notification(
+        template=sample_email_template, created_at=datetime.utcnow() - timedelta(hours=2), status="created"
+    )
+    mocker.patch.object(deliver_email, "apply_async", side_effect=ConnectionError("SQS unreachable"))
+
+    replay_created_notifications_nl()
+
+    # upstream's send_notification_to_queue would have deleted it
+    assert Notification.query.get(notification.id).status == "created"
+    # and the next run tries again
+    assert replay_redis.keys == {}
+
+
+def test_replay_created_notifications_nl_recreates_pdf_tasks_for_letters_not_ready_to_send(
+    sample_letter_template, mock_celery_task
+):
+    mock_task = mock_celery_task(get_pdf_for_templated_letter)
+    create_notification(
+        template=sample_letter_template, billable_units=0, created_at=datetime.utcnow() - timedelta(minutes=20)
+    )
+    old_letter = create_notification(
+        template=sample_letter_template, billable_units=0, created_at=datetime.utcnow() - timedelta(hours=2)
+    )
+
+    replay_created_notifications_nl()
+
+    mock_task.assert_called_once_with(
+        [str(old_letter.id)], queue=QueueNames.CREATE_LETTERS_PDF, MessageGroupId=str(old_letter.service_id)
     )
