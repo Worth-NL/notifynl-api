@@ -460,7 +460,7 @@ def test_messagebox_check_sending_status_fails_notification_on_ebms_failure_even
     mock_core_client = _mock_core_client_for_events(
         mocker, [MessageEvent(message_id="ebms-message-1@ebms.notifynl.nl", type=event_type)]
     )
-    mock_callback = mocker.patch("app.messagebox.failures.check_and_queue_callback_task")
+    mock_callback = mocker.patch("app.messagebox.failures_nl.check_and_queue_callback_task")
 
     messagebox_check_sending_status()
 
@@ -479,7 +479,7 @@ def test_messagebox_check_sending_status_leaves_notifications_without_a_failure_
     mocker, sending_messagebox_notification
 ):
     mock_core_client = _mock_core_client_for_events(mocker)
-    mock_callback = mocker.patch("app.messagebox.failures.check_and_queue_callback_task")
+    mock_callback = mocker.patch("app.messagebox.failures_nl.check_and_queue_callback_task")
 
     messagebox_check_sending_status()
 
@@ -500,7 +500,7 @@ def test_messagebox_check_sending_status_logs_an_unmatched_event_once_and_marks_
     mocker, sending_messagebox_notification, caplog, event
 ):
     mock_core_client = _mock_core_client_for_events(mocker, [event])
-    mock_callback = mocker.patch("app.messagebox.failures.check_and_queue_callback_task")
+    mock_callback = mocker.patch("app.messagebox.failures_nl.check_and_queue_callback_task")
 
     with caplog.at_level("WARNING"):
         messagebox_check_sending_status()
@@ -519,7 +519,7 @@ def test_messagebox_check_sending_status_never_overwrites_a_settled_notification
     mock_core_client = _mock_core_client_for_events(
         mocker, [MessageEvent(message_id="ebms-message-1@ebms.notifynl.nl", type=MessageEventType.EXPIRED)]
     )
-    mock_callback = mocker.patch("app.messagebox.failures.check_and_queue_callback_task")
+    mock_callback = mocker.patch("app.messagebox.failures_nl.check_and_queue_callback_task")
 
     messagebox_check_sending_status()
 
@@ -544,7 +544,7 @@ def test_messagebox_check_sending_status_stops_when_an_event_cannot_be_marked_pr
         ],
         process_side_effect=EbmsConnectionError("unreachable"),
     )
-    mocker.patch("app.messagebox.failures.check_and_queue_callback_task")
+    mocker.patch("app.messagebox.failures_nl.check_and_queue_callback_task")
 
     messagebox_check_sending_status()
 
@@ -563,7 +563,7 @@ def test_messagebox_check_sending_status_still_times_out_when_ebms_core_is_unrea
         created_at=datetime.utcnow() - timedelta(hours=73),
     )
     _mock_core_client_for_events(mocker, list_side_effect=EbmsConnectionError("unreachable"))
-    mocker.patch("app.messagebox.failures.check_and_queue_callback_task")
+    mocker.patch("app.messagebox.failures_nl.check_and_queue_callback_task")
 
     messagebox_check_sending_status()
 
@@ -585,7 +585,7 @@ def test_messagebox_check_sending_status_times_out_sending_after_72_hours_and_qu
     waiting = sending(now - timedelta(hours=71))
     settled = sending(now - timedelta(days=14), status=NOTIFICATION_DELIVERED)
     _mock_core_client_for_events(mocker)
-    mock_callback = mocker.patch("app.messagebox.failures.check_and_queue_callback_task")
+    mock_callback = mocker.patch("app.messagebox.failures_nl.check_and_queue_callback_task")
 
     messagebox_check_sending_status()
 
@@ -610,7 +610,7 @@ def test_messagebox_check_sending_status_prefers_the_ebms_failure_over_the_timeo
     _mock_core_client_for_events(
         mocker, [MessageEvent(message_id="ebms-message-3@ebms.notifynl.nl", type=MessageEventType.EXPIRED)]
     )
-    mock_callback = mocker.patch("app.messagebox.failures.check_and_queue_callback_task")
+    mock_callback = mocker.patch("app.messagebox.failures_nl.check_and_queue_callback_task")
 
     messagebox_check_sending_status()
 

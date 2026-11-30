@@ -17,7 +17,7 @@ from app.dao import notifications_dao
 from app.errors import VirusScanError
 from app.exceptions import NotificationTechnicalFailureException
 from app.messagebox.constants import TECHNICAL_FAILURE_SEND_REJECTED, TECHNICAL_FAILURE_SEND_RETRIES_EXHAUSTED
-from app.messagebox.failures import fail_messagebox_notification
+from app.messagebox.failures_nl import fail_messagebox_notification
 from app.models import Notification
 from app.notifications.notifications_ses_callback import check_and_queue_callback_task
 
