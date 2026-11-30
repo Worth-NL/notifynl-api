@@ -118,6 +118,19 @@ def test_deployed_environments_keep_letters_on_the_dvla_path_by_default(config_w
         assert DVLA_TASKS <= set(config.CELERY["beat_schedule"])
 
 
+def test_every_nl_environment_exits_the_worker_on_broker_connection_loss(config_without_stub_env):
+    # a worker that reconnects in-process stops polling SQS (celery/kombu#2768); Kubernetes restarts it instead
+    for config in (
+        config_without_stub_env.ConfigNL,
+        config_without_stub_env.DevNL,
+        config_without_stub_env.TestNL,
+        config_without_stub_env.AccNL,
+        config_without_stub_env.ProdNL,
+    ):
+        assert config.CELERY["broker_connection_retry"] is False
+        assert config.CELERY["broker_connection_retry_on_startup"] is True
+
+
 def test_deployed_environments_default_to_the_real_third_parties(config_without_stub_env):
     for config in (config_without_stub_env.TestNL, config_without_stub_env.AccNL):
         assert config.PINGEN_API_URL == "https://api-staging.pingen.com"
