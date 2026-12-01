@@ -45,7 +45,8 @@ class SQSPollHeartbeat(bootsteps.StartStopStep):
         self.last_touch = float("-inf")
         self.logger = logging.getLogger(__name__)
         if self.enabled:
-            # /tmp outlives a container restart; a file left by the previous container must not pass the startupProbe
+            # entrypoint.sh already drops the previous container's file before the startupProbe can see it; this runs
+            # after the imports, too late for that, and only covers workers started without entrypoint.sh
             self.heartbeat_file.unlink(missing_ok=True)
 
     def start(self, parent):
