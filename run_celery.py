@@ -29,12 +29,14 @@ import pycurl  # noqa
 
 # notify_celery is referenced from manifest_delivery_base.yml, and cannot be removed
 from app import create_app, notify_celery  # noqa
+from app.celery.worker_health_nl import SQSPollHeartbeat  # noqa
 from app.notify_api_flask_app import NotifyApiFlaskApp  # noqa
 
 application = NotifyApiFlaskApp("delivery")
 create_app(application)
 celery_logging.set_up_logging(application.config)
 set_up_profiling_for_celery()
+notify_celery.steps["consumer"].add(SQSPollHeartbeat)
 
 
 @worker_process_init.connect
