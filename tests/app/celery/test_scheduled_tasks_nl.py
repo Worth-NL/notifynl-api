@@ -18,7 +18,11 @@ from app.celery.scheduled_tasks import (
     check_if_letters_still_pending_virus_check,
     generate_sms_delivery_stats,
 )
-from app.celery.scheduled_tasks_nl import REPLAY_INTERVAL_SECONDS, replay_created_notifications_nl
+from app.celery.scheduled_tasks_nl import (
+    MAX_CONSECUTIVE_ENQUEUE_FAILURES,
+    REPLAY_INTERVAL_SECONDS,
+    replay_created_notifications_nl,
+)
 from app.config import QueueNames, TaskNames
 from app.constants import (
     KEY_TYPE_TEST,
@@ -736,11 +740,17 @@ def test_replay_created_notifications_nl_resends_once_the_hour_has_passed(
     assert email_delivery_queue.call_count == 2
 
 
+def test_replay_marker_expires_between_the_third_and_fourth_run():
+    # the task runs every 15 minutes, and the fourth run must find the marker gone
+    assert 45 * 60 < REPLAY_INTERVAL_SECONDS < 60 * 60
+
+
 def test_replay_created_notifications_nl_resends_without_the_limit_when_redis_fails(
     old_created_notifications, mock_celery_task, mocker
 ):
     mocker.patch.object(redis_store, "active", True)
-    mocker.patch.object(redis_store, "redis_store", mocker.Mock(set=mocker.Mock(side_effect=RedisError("down"))))
+    failing_redis = mocker.Mock(set=mocker.Mock(side_effect=RedisError("down")))
+    mocker.patch.object(redis_store, "redis_store", failing_redis)
     email_delivery_queue = mock_celery_task(deliver_email)
     sms_delivery_queue = mock_celery_task(deliver_sms)
 
@@ -749,6 +759,8 @@ def test_replay_created_notifications_nl_resends_without_the_limit_when_redis_fa
 
     assert email_delivery_queue.call_count == 2
     assert sms_delivery_queue.call_count == 2
+    # a Redis that hangs costs one socket timeout per run, not one per notification
+    assert failing_redis.set.call_count == 2
 
 
 def test_replay_created_notifications_nl_keeps_the_notification_when_the_enqueue_fails(
@@ -767,6 +779,51 @@ def test_replay_created_notifications_nl_keeps_the_notification_when_the_enqueue
     assert replay_redis.keys == {}
 
 
+def _old_created_notifications(template, count):
+    return [
+        create_notification(template=template, created_at=datetime.utcnow() - timedelta(hours=2), status="created")
+        for _ in range(count)
+    ]
+
+
+def test_replay_created_notifications_nl_stops_a_type_after_consecutive_enqueue_failures(
+    sample_service, mocker, mock_celery_task, replay_redis, caplog
+):
+    email_template = create_template(service=sample_service, template_type="email")
+    sms_template = create_template(service=sample_service, template_type="sms")
+    _old_created_notifications(email_template, MAX_CONSECUTIVE_ENQUEUE_FAILURES + 1)
+    (old_sms,) = _old_created_notifications(sms_template, 1)
+    email_enqueue = mocker.patch.object(deliver_email, "apply_async", side_effect=ConnectionError("SQS unreachable"))
+    sms_delivery_queue = mock_celery_task(deliver_sms)
+
+    with caplog.at_level("ERROR"):
+        replay_created_notifications_nl()
+
+    assert email_enqueue.call_count == MAX_CONSECUTIVE_ENQUEUE_FAILURES
+    assert [message for message in caplog.messages if message.startswith("Stopping the")] == [
+        f"Stopping the email replay after {MAX_CONSECUTIVE_ENQUEUE_FAILURES} consecutive enqueue failures: "
+        "the queue is not accepting tasks"
+    ]
+    # the other types still run
+    sms_delivery_queue.assert_called_once()
+    assert replay_redis.keys == {f"replayed-notification-{old_sms.id}": 1}
+
+
+def test_replay_created_notifications_nl_resets_the_failure_count_after_an_enqueue(
+    sample_email_template, mocker, replay_redis
+):
+    failures = MAX_CONSECUTIVE_ENQUEUE_FAILURES - 1
+    _old_created_notifications(sample_email_template, 2 * failures + 1)
+    outage = ConnectionError("SQS unreachable")
+    email_enqueue = mocker.patch.object(
+        deliver_email, "apply_async", side_effect=[outage] * failures + [None] + [outage] * failures
+    )
+
+    replay_created_notifications_nl()
+
+    assert email_enqueue.call_count == 2 * failures + 1
+
+
 def test_replay_created_notifications_nl_recreates_pdf_tasks_for_letters_not_ready_to_send(
     sample_letter_template, mock_celery_task
 ):
@@ -783,3 +840,31 @@ def test_replay_created_notifications_nl_recreates_pdf_tasks_for_letters_not_rea
     mock_task.assert_called_once_with(
         [str(old_letter.id)], queue=QueueNames.CREATE_LETTERS_PDF, MessageGroupId=str(old_letter.service_id)
     )
+
+
+def test_replay_created_notifications_nl_recreates_a_letter_pdf_at_most_once_an_hour(
+    sample_letter_template, mock_celery_task, replay_redis
+):
+    mock_task = mock_celery_task(get_pdf_for_templated_letter)
+    old_letter = create_notification(
+        template=sample_letter_template, billable_units=0, created_at=datetime.utcnow() - timedelta(hours=2)
+    )
+
+    replay_created_notifications_nl()
+    replay_created_notifications_nl()  # the next run, 15 minutes later
+
+    assert mock_task.call_count == 1
+    assert replay_redis.expiry == {f"replayed-notification-{old_letter.id}": REPLAY_INTERVAL_SECONDS}
+
+
+def test_replay_created_notifications_nl_releases_the_letter_claim_when_the_enqueue_fails(
+    sample_letter_template, mocker, replay_redis
+):
+    create_notification(
+        template=sample_letter_template, billable_units=0, created_at=datetime.utcnow() - timedelta(hours=2)
+    )
+    mocker.patch.object(get_pdf_for_templated_letter, "apply_async", side_effect=ConnectionError("SQS unreachable"))
+
+    replay_created_notifications_nl()
+
+    assert replay_redis.keys == {}
