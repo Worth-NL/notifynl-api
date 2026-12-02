@@ -11,12 +11,13 @@ from app.constants import (
     NOTIFICATION_CREATED,
     NOTIFICATION_PENDING_VIRUS_CHECK,
     NOTIFICATION_SENDING,
-    NOTIFICATION_TECHNICAL_FAILURE,
     NOTIFICATION_VIRUS_SCAN_FAILED,
 )
 from app.dao import notifications_dao
 from app.errors import VirusScanError
 from app.exceptions import NotificationTechnicalFailureException
+from app.messagebox.constants import TECHNICAL_FAILURE_SEND_REJECTED, TECHNICAL_FAILURE_SEND_RETRIES_EXHAUSTED
+from app.messagebox.failures_nl import fail_messagebox_notification
 from app.models import Notification
 from app.notifications.notifications_ses_callback import check_and_queue_callback_task
 
@@ -166,7 +167,7 @@ def messagebox_deliver(self, notification_id: str):
         current_app.logger.exception(
             "Messagebox notification %s failed: %s", notification_id, e, extra={"notification_id": notification_id}
         )
-        notifications_dao.update_notification_status_by_id(notification.id, NOTIFICATION_TECHNICAL_FAILURE)
+        fail_messagebox_notification(notification.id, TECHNICAL_FAILURE_SEND_REJECTED)
         return
     except Exception:
         current_app.logger.exception(
@@ -184,7 +185,7 @@ def messagebox_deliver(self, notification_id: str):
                 "RETRY FAILED: Max retries reached. The task messagebox_deliver failed for "
                 f"notification {notification_id}. Notification has been updated to technical-failure"
             )
-            notifications_dao.update_notification_status_by_id(notification.id, NOTIFICATION_TECHNICAL_FAILURE)
+            fail_messagebox_notification(notification.id, TECHNICAL_FAILURE_SEND_RETRIES_EXHAUSTED)
             raise NotificationTechnicalFailureException(message) from retry_exc
         return
 

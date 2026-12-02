@@ -2,6 +2,14 @@
 
 export PROMETHEUS_MULTIPROC_DIR="/tmp"
 
+# === NotifyNL
+# /tmp outlives a container restart: drop the previous container's worker heartbeat before Python starts, so it
+# can't pass the new container's startupProbe (app/celery/worker_health_nl.py, notifynl-full celeryHeartbeat)
+if [ -n "$CELERY_WORKER_HEARTBEAT_FILE" ]; then
+  rm -f "$CELERY_WORKER_HEARTBEAT_FILE"
+fi
+# ============
+
 CONCURRENCY=${CONCURRENCY:-4}
 
 # Define a common command prefix

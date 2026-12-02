@@ -840,12 +840,15 @@ class TaskNamesNL(TaskNames):
     MESSAGEBOX_VIRUS_SCAN_FAILED = "messagebox.virus-scan-failed"
     MESSAGEBOX_PROCESS_UNPROCESSED = "messagebox.process-unprocessed"
     MESSAGEBOX_CHECK_STILL_PENDING = "messagebox.check-still-pending"
+    MESSAGEBOX_CHECK_SENDING_STATUS = "messagebox.check-sending-status"
+    MESSAGEBOX_ALERT_TECHNICAL_FAILURES = "messagebox.alert-technical-failures"
     DELIVER_LETTER_VIA_PROVIDER = "deliver-letter-via-provider"
     CHECK_LETTER_ENDPOINT_CONNECTION = "check-letter-endpoint-connection"
     DISPATCH_STRANDED_LETTERS = "dispatch-stranded-letters"
     CHECK_LETTERS_STUCK_SENDING = "check-letters-stuck-sending"
     CHECK_PROVIDER_LETTERS_IN_TECHNICAL_FAILURE = "check-provider-letters-in-technical-failure"
     PROCESS_LETTER_PROVIDER_STATUS = "process-letter-provider-status"
+    REPLAY_CREATED_NOTIFICATIONS = "replay-created-notifications-nl"
     # Precompiled letters submitted as multiple PDFs, merged into one letter before delivery -
     # own dedicated task flow, parallel to (and independent of) the single-PDF SCAN_FILE/
     # SANITISE_LETTER/PROCESS_VIRUS_SCAN_* flow above.
@@ -973,14 +976,53 @@ class ConfigNL(Config):
         "options": {"queue": QueueNamesNL.PERIODIC},
     }
 
+    # Messagebox notifications still in `sending` after this go to technical-failure (messagebox-no-result): the same
+    # 3 days as SENDING_NOTIFICATIONS_TIMEOUT_PERIOD for email and SMS. Read from the class, not current_app.config,
+    # since the tests run on the upstream Test config.
+    MESSAGEBOX_SENDING_TIMEOUT_PERIOD = 259200  # 3 days
+
+    # Picks up ebms-core's delivery failures (no async BerichtVerwerkResponse ever comes for those) and times out
+    # `sending` after MESSAGEBOX_SENDING_TIMEOUT_PERIOD, at the same cadence as the unprocessed-envelope poll above.
+    BEAT_SCHEDULE["messagebox-check-sending-status"] = {
+        "task": TaskNamesNL.MESSAGEBOX_CHECK_SENDING_STATUS,
+        "schedule": crontab(minute=MESSAGEBOX_POLL_FREQUENCY),
+        "options": {"queue": QueueNamesNL.PERIODIC},
+    }
+
+    # Must stay on the hour: the alert reports the previous whole hour, so any other cadence reports a failure twice
+    # or never.
+    BEAT_SCHEDULE["messagebox-alert-technical-failures"] = {
+        "task": TaskNamesNL.MESSAGEBOX_ALERT_TECHNICAL_FAILURES,
+        "schedule": crontab(minute=0),
+        "options": {"queue": QueueNamesNL.PERIODIC},
+    }
+
+    # Same schedule, NL task: re-sends a notification at most once an hour and never deletes it when the enqueue
+    # fails (app/celery/scheduled_tasks_nl.py). A new dict, because BEAT_SCHEDULE shares its entries with Config's.
+    BEAT_SCHEDULE["replay-created-notifications"] = {
+        **BEAT_SCHEDULE["replay-created-notifications"],
+        "task": TaskNamesNL.REPLAY_CREATED_NOTIFICATIONS,
+    }
+
     CELERY_IMPORTS = Config.CELERY["imports"] + [
         "app.celery.messagebox_tasks",
         "app.celery.messagebox_scheduled_tasks",
         "app.celery.letter_provider_tasks",
+        "app.celery.scheduled_tasks_nl",
     ]
+
+    # Workers exit on a lost broker connection instead of reconnecting in-process, so Kubernetes restarts them.
+    # Celery's in-process reconnect resets the event-loop hub, and with kombu >= 5.6.1 the new SQS channel then never
+    # polls again while the process looks healthy (celery/kombu#2768, still open in kombu 5.7.0). Only the worker
+    # consumer reads these two settings; startup keeps retrying.
+    CELERY_FAIL_FAST_ON_BROKER_LOSS = {
+        "broker_connection_retry": False,
+        "broker_connection_retry_on_startup": True,
+    }
 
     CELERY = {
         **Config.CELERY,
+        **CELERY_FAIL_FAST_ON_BROKER_LOSS,
         "broker_transport_options": BROKER_TRANSPORT_OPTIONS,
         "beat_schedule": BEAT_SCHEDULE,
         "imports": CELERY_IMPORTS,
