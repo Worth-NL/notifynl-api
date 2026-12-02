@@ -2,6 +2,7 @@ import importlib.util
 
 import bcrypt
 import pytest
+from celery.schedules import crontab
 
 import app.config
 from app.config import Config, build_letter_beat_schedule
@@ -116,6 +117,59 @@ def test_deployed_environments_keep_letters_on_the_dvla_path_by_default(config_w
     for config in (config_without_stub_env.TestNL, config_without_stub_env.AccNL, config_without_stub_env.ProdNL):
         assert not config.LETTER_DELIVERY_VIA_PROVIDERS
         assert DVLA_TASKS <= set(config.CELERY["beat_schedule"])
+
+
+def test_every_environment_polls_ebms_core_for_messagebox_delivery_status(config_without_stub_env):
+    configs = (
+        config_without_stub_env.DevNL,
+        config_without_stub_env.TestNL,
+        config_without_stub_env.AccNL,
+        config_without_stub_env.ProdNL,
+    )
+    for config in configs:
+        schedule = config.CELERY["beat_schedule"]
+        entry = schedule["messagebox-check-sending-status"]
+        assert entry["task"] == app.config.TaskNamesNL.MESSAGEBOX_CHECK_SENDING_STATUS
+        assert entry["options"] == {"queue": app.config.QueueNamesNL.PERIODIC}
+        # same cadence as the unprocessed-envelope poll
+        assert entry["schedule"] == schedule["messagebox-process-unprocessed"]["schedule"]
+        # the technical-failure alert reports the previous whole hour, so it must run exactly on the hour
+        alert = schedule["messagebox-alert-technical-failures"]
+        assert alert["task"] == app.config.TaskNamesNL.MESSAGEBOX_ALERT_TECHNICAL_FAILURES
+        assert alert["options"] == {"queue": app.config.QueueNamesNL.PERIODIC}
+        assert alert["schedule"] == crontab(minute=0)
+
+
+def test_every_nl_environment_exits_the_worker_on_broker_connection_loss(config_without_stub_env):
+    # a worker that reconnects in-process stops polling SQS (celery/kombu#2768); Kubernetes restarts it instead
+    for config in (
+        config_without_stub_env.ConfigNL,
+        config_without_stub_env.DevNL,
+        config_without_stub_env.TestNL,
+        config_without_stub_env.AccNL,
+        config_without_stub_env.ProdNL,
+    ):
+        assert config.CELERY["broker_connection_retry"] is False
+        assert config.CELERY["broker_connection_retry_on_startup"] is True
+
+
+def test_every_nl_environment_replays_created_notifications_with_the_nl_task(config_without_stub_env):
+    upstream_entry = config_without_stub_env.Config.CELERY["beat_schedule"]["replay-created-notifications"]
+
+    for config in (
+        config_without_stub_env.DevNL,
+        config_without_stub_env.TestNL,
+        config_without_stub_env.AccNL,
+        config_without_stub_env.ProdNL,
+    ):
+        entry = config.CELERY["beat_schedule"]["replay-created-notifications"]
+        assert entry["task"] == "replay-created-notifications-nl"
+        assert entry["schedule"] == upstream_entry["schedule"]
+        assert entry["options"] == upstream_entry["options"]
+        assert "app.celery.scheduled_tasks_nl" in config.CELERY["imports"]
+
+    # the upstream schedule itself is left alone
+    assert upstream_entry["task"] == "replay-created-notifications"
 
 
 def test_deployed_environments_default_to_the_real_third_parties(config_without_stub_env):
