@@ -18,13 +18,7 @@ repos:
   # uv version.
   rev: 0.12.3
   hooks:
-    - id: pip-compile
-      name: pip-compile requirements.in
-      args: [requirements.in, -o, requirements.txt]
-    - id: pip-compile
-      name: pip-compile requirements_for_test.in
-      args: [requirements_for_test.in, -o, requirements_for_test.txt]
-      files: ^requirements_for_test\.(in|txt)$
+    # [NOTIFYNL] only the NL lockfiles are compiled: upstream's stay as upstream ships them
     - id: pip-compile
       name: pip-compile requirements_nl.in
       args: [requirements_nl.in, -o, requirements_nl.txt]
