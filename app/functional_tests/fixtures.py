@@ -35,7 +35,7 @@ from app.dao.users_dao import (
 )
 from app.errors import InvalidRequest
 from app.models import Organisation, Service, User
-from app.schemas import api_key_schema, template_schema
+from app.schemas import create_api_key_schema, template_schema
 
 FIXTURE_EMAIL_DOMAIN = "smoke-test.notifynl.invalid"
 FIXTURE_ORG_NAME = "Smoke Tests"
@@ -243,7 +243,7 @@ def _get_or_create_org() -> Organisation:
 def _create_api_key(name, service_id, user_id, key_type):
     request = {"created_by": user_id, "key_type": key_type, "name": name}
     fetched_service = dao_fetch_service_by_id(service_id=service_id)
-    valid_api_key = api_key_schema.load(request)
+    valid_api_key = create_api_key_schema.load(request)
     valid_api_key.service = fetched_service
     save_model_api_key(valid_api_key)
     return valid_api_key

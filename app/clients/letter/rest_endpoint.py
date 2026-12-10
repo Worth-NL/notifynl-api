@@ -20,7 +20,7 @@ from app.letters_nl.constants import (
     LETTER_PROVIDER_REST_ENDPOINT,
 )
 from app.letters_nl.url_validation import InvalidLetterEndpointUrl, validate_letter_endpoint_url
-from app.otel_metrics.provider import record_request_duration
+from app.metrics.provider import record_request_duration
 from app.utils_nl import get_ca_bundle, get_client_certificate
 
 # (connect, read) - the read timeout allows for endpoints that take a while to accept a multi-page PDF, as a timed out

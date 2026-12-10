@@ -258,7 +258,9 @@ def test_should_cache_template_lookups_in_memory(mocker, api_client_request, sam
     assert Notification.query.count() == 5
 
 
-def test_should_cache_template_and_service_in_redis(mocker, api_client_request, sample_template):
+def test_should_cache_template_and_service_in_redis(
+    mocker, api_client_request, sample_template, sample_api_key, mock__record_service_api_key_usage
+):
     from app.schemas import service_schema, template_schema
 
     mock_redis_get = mocker.patch(
@@ -306,8 +308,13 @@ def test_should_cache_template_and_service_in_redis(mocker, api_client_request, 
     assert json.loads(templates_call[0][1]) == {"data": template_dict}
     assert templates_call[1]["ex"] == 2_419_200
 
+    # API key logging is also cached but mocked out in this particular test
+    assert mock__record_service_api_key_usage.called is True
 
-def test_should_return_template_if_found_in_redis(mocker, api_client_request, sample_template):
+
+def test_should_return_template_if_found_in_redis(
+    mocker, api_client_request, sample_template, mock__record_service_api_key_usage
+):
     from app.schemas import service_schema, template_schema
 
     service_dict = service_schema.dump(sample_template.service)
@@ -339,6 +346,7 @@ def test_should_return_template_if_found_in_redis(mocker, api_client_request, sa
 
     assert mock_get_template.called is False
     assert mock_get_service.called is False
+    assert mock__record_service_api_key_usage.called is True
 
 
 @pytest.mark.parametrize(
@@ -1154,6 +1162,48 @@ def test_post_sms_notification_returns_400_if_number_not_in_guest_list(
     assert error_json["errors"] == [
         {"error": "BadRequestError", "message": "Can’t send to this recipient using a team-only API key"}
     ]
+
+
+@pytest.mark.parametrize(
+    "template_type, recipient_data",
+    (
+        ("email", {"email_address": "simulate-delivered@notifications.service.gov.uk"}),
+        ("email", {"email_address": "simulate-delivered-2@notifications.service.gov.uk"}),
+        ("email", {"email_address": "simulate-delivered-3@notifications.service.gov.uk"}),
+        pytest.param(
+            "email",
+            {"email_address": "simulate-delivered-4@notifications.service.gov.uk"},  # Email address not in guest list
+            marks=pytest.mark.xfail(raises=AssertionError),
+        ),
+        ("sms", {"phone_number": "+447700900000"}),
+        ("sms", {"phone_number": "+447700900111"}),
+        ("sms", {"phone_number": "+447700900222"}),
+        pytest.param(
+            "sms",
+            {"phone_number": "+447700900333"},  # Phone number not in guest list
+            marks=pytest.mark.xfail(raises=AssertionError),
+        ),
+    ),
+)
+@pytest.mark.parametrize("restricted", [True, False])
+def test_post_notification_allows_simulated_recipients_with_team_key(
+    notify_db_session,
+    api_client_request,
+    restricted,
+    template_type,
+    recipient_data,
+):
+    service = create_service(restricted=restricted, service_permissions=[SMS_TYPE, EMAIL_TYPE])
+    template = create_template(service=service, template_type=template_type)
+
+    api_client_request.post(
+        service.id,
+        "v2_notifications.post_notification",
+        notification_type=template_type,
+        _api_key_type="team",
+        _data=recipient_data | {"template_id": template.id},
+        _expected_status=201,
+    )
 
 
 @pytest.mark.parametrize(

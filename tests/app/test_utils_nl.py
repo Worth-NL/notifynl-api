@@ -117,8 +117,10 @@ def test_get_client_certificate_warns_once_when_default_certificate_is_missing(n
         get_client_certificate(EINDHOVEN_URL)
 
     assert _missing_default_certificate_warnings(caplog) == [
-        f"Default client certificate [{default_certificate}] does not exist, "
-        "so hosts without their own certificate get none."
+        (
+            f"Default client certificate [{default_certificate}] does not exist, "
+            "so hosts without their own certificate get none."
+        )
     ]
 
 

@@ -20,18 +20,17 @@ from flask import (
 from flask_marshmallow import Marshmallow
 from flask_migrate import Migrate
 from flask_sqlalchemy import SQLAlchemy
-from gds_metrics import GDSMetrics
-from gds_metrics.metrics import Gauge, Histogram
 from notifications_utils import request_helper
 from notifications_utils.celery import NotifyCelery
 from notifications_utils.clients.encryption.encryption_client import Encryption
 from notifications_utils.clients.redis.redis_client import RedisClient
 from notifications_utils.clients.signing.signing_client import Signing
 from notifications_utils.clients.zendesk.zendesk_client import ZendeskClient
-from notifications_utils.eventlet import EventletTimeout
+from notifications_utils.greenlet import RequestHandlingTimeout
 from notifications_utils.json import FlaskRelaxedContainerJSONProvider
 from notifications_utils.local_vars import LazyLocalGetter
 from notifications_utils.logging import flask as utils_logging
+from opentelemetry.metrics import get_meter
 from sqlalchemy import event
 from sqlalchemy.orm import declarative_base
 from werkzeug.exceptions import HTTPException as WerkzeugHTTPException
@@ -66,15 +65,10 @@ notify_celery = NotifyCelery()
 signing = Signing()
 encryption = Encryption()
 redis_store = RedisClient()
-metrics = GDSMetrics()
+meter = get_meter(__name__)
 
 api_user = LocalProxy(lambda: g.api_user)
 authenticated_service = LocalProxy(lambda: g.authenticated_service)
-
-CONCURRENT_REQUESTS = Gauge(
-    "concurrent_web_request_count",
-    "How many concurrent requests are currently being served",
-)
 
 #
 # "clients" that need thread-local copies
@@ -224,8 +218,6 @@ def create_app(application: Flask) -> Flask:
     application.config["NOTIFY_APP_NAME"] = application.name
     init_app(application)
 
-    # Metrics intentionally high up to give the most accurate timing and reliability that the metric is recorded
-    metrics.init_app(application)
     request_helper.init_app(application)
     db.init_app(application)
     migrate.init_app(application, db=db)
@@ -461,6 +453,7 @@ def register_blueprint(application):
 
 def register_v2_blueprints(application):
     from app.authentication.auth import requires_auth
+    from app.v2.api_key_usage import record_api_key_usage
     from app.v2.inbound_sms.get_inbound_sms import v2_inbound_sms_blueprint
     from app.v2.notifications import (  # noqa
         get_notifications,
@@ -476,29 +469,30 @@ def register_v2_blueprints(application):
     from app.v2.templates.get_templates import v2_templates_blueprint
 
     v2_notification_blueprint.before_request(requires_auth)
+    v2_notification_blueprint.before_request(record_api_key_usage)
     application.register_blueprint(v2_notification_blueprint)
 
     v2_templates_blueprint.before_request(requires_auth)
+    v2_templates_blueprint.before_request(record_api_key_usage)
     application.register_blueprint(v2_templates_blueprint)
 
     v2_template_blueprint.before_request(requires_auth)
+    v2_template_blueprint.before_request(record_api_key_usage)
     application.register_blueprint(v2_template_blueprint)
 
     v2_inbound_sms_blueprint.before_request(requires_auth)
+    v2_inbound_sms_blueprint.before_request(record_api_key_usage)
     application.register_blueprint(v2_inbound_sms_blueprint)
 
 
 def init_app(app):
     @app.before_request
     def record_request_details():
-        CONCURRENT_REQUESTS.inc()
-
         g.start = monotonic()
         g.endpoint = request.endpoint
 
     @app.after_request
     def after_request(response):
-        CONCURRENT_REQUESTS.dec()
         response.headers.add("Access-Control-Allow-Origin", "*")
         response.headers.add("Access-Control-Allow-Headers", "Content-Type,Authorization")
         response.headers.add("Access-Control-Allow-Methods", "GET,PUT,POST,DELETE")
@@ -521,8 +515,8 @@ def init_app(app):
         code = getattr(error, "code", 500)
         return jsonify(result="error", message=msg), code
 
-    @app.errorhandler(EventletTimeout)
-    def eventlet_timeout(error):
+    @app.errorhandler(RequestHandlingTimeout)
+    def request_handling_timeout(error):
         app.logger.exception(error)
         return jsonify(result="error", message="Timeout serving request"), 504
 
@@ -547,22 +541,40 @@ def create_random_identifier():
 def setup_sqlalchemy_events(app):  # noqa: C901
     # need this or db.engines isn't accessible
     with app.app_context():
-        TOTAL_DB_CONNECTIONS = Gauge(
+        TOTAL_DB_CONNECTIONS = meter.create_up_down_counter(
             "db_connection_total_connected",
-            "How many db connections are currently held (potentially idle) by the server",
-            ["bind", "inet_server_addr"],
+            unit="{connection}",
+            description="How many db connections are currently held (potentially idle) by the server",
         )
 
-        TOTAL_CHECKED_OUT_DB_CONNECTIONS = Gauge(
+        TOTAL_CHECKED_OUT_DB_CONNECTIONS = meter.create_up_down_counter(
             "db_connection_total_checked_out",
-            "How many db connections are currently checked out by web requests",
-            ["bind", "inet_server_addr"],
+            unit="{connection}",
+            description="How many db connections are currently checked out by web requests",
         )
 
-        DB_CONNECTION_OPEN_DURATION_SECONDS = Histogram(
+        DB_CONNECTION_OPEN_DURATION_SECONDS = meter.create_histogram(
             "db_connection_open_duration_seconds",
-            "How long db connections are held open for in seconds",
-            ["method", "host", "path", "bind", "inet_server_addr"],
+            unit="s",
+            description="How long db connections are held open for in seconds",
+            # This metric used to be captured by the Prometheus client using the default bucket boundaries,
+            # so we replicate them here
+            explicit_bucket_boundaries_advisory=[
+                0.005,
+                0.01,
+                0.025,
+                0.05,
+                0.075,
+                0.1,
+                0.25,
+                0.5,
+                0.75,
+                1.0,
+                2.5,
+                5.0,
+                7.5,
+                10.0,
+            ],
         )
 
         # do not be tempted to reference _bind_key & _engine from inside a closure - the for-loop
@@ -621,13 +633,17 @@ def setup_sqlalchemy_events(app):  # noqa: C901
 
                 dbapi_connection.autocommit = False
 
-                TOTAL_DB_CONNECTIONS.labels(str(bind_key), str(connection_record.info["inet_server_addr"])).inc()
+                TOTAL_DB_CONNECTIONS.add(
+                    1, {"bind": str(bind_key), "inet_server_addr": str(connection_record.info["inet_server_addr"])}
+                )
                 connection_record.info["counted_in_TOTAL_DB_CONNECTIONS"] = True
 
             @event.listens_for(_engine, "close")
             def close(dbapi_connection, connection_record, bind_key=_bind_key, engine=_engine):
                 if connection_record.info.get("counted_in_TOTAL_DB_CONNECTIONS"):
-                    TOTAL_DB_CONNECTIONS.labels(str(bind_key), str(connection_record.info["inet_server_addr"])).dec()
+                    TOTAL_DB_CONNECTIONS.add(
+                        -1, {"bind": str(bind_key), "inet_server_addr": str(connection_record.info["inet_server_addr"])}
+                    )
 
                 # otherwise we presumably had some failure before we got a chance to increment
                 # TOTAL_DB_CONNECTIONS for this connection so shouldn't decrement it accordingly
@@ -636,9 +652,9 @@ def setup_sqlalchemy_events(app):  # noqa: C901
             def checkout(dbapi_connection, connection_record, connection_proxy, bind_key=_bind_key, engine=_engine):
                 try:
                     # connection given to a web worker
-                    TOTAL_CHECKED_OUT_DB_CONNECTIONS.labels(
-                        str(bind_key), str(connection_record.info["inet_server_addr"])
-                    ).inc()
+                    TOTAL_CHECKED_OUT_DB_CONNECTIONS.add(
+                        1, {"bind": str(bind_key), "inet_server_addr": str(connection_record.info["inet_server_addr"])}
+                    )
 
                     # this will overwrite any previous checkout_at timestamp
                     connection_record.info["checkout_at"] = time.monotonic()
@@ -664,7 +680,9 @@ def setup_sqlalchemy_events(app):  # noqa: C901
                         }
                     # anything else. migrations possibly, or flask cli commands.
                     else:
-                        current_app.logger.warning("Checked out sqlalchemy connection from outside of request/task")
+                        if current_app.config["ENABLE_DATABASE_CONNECTION_CHECKOUT_OUTSIDE_CONTEXT_WARNING"]:
+                            current_app.logger.warning("Checked out sqlalchemy connection from outside of request/task")
+
                         connection_record.info["request_data"] = {
                             "method": "unknown",
                             "host": "unknown",
@@ -675,25 +693,36 @@ def setup_sqlalchemy_events(app):  # noqa: C901
 
             @event.listens_for(_engine, "checkin")
             def checkin(dbapi_connection, connection_record, bind_key=_bind_key, engine=_engine):
-                if "checkout_at" not in connection_record.info or "request_data" not in connection_record.info:
-                    # we can get in this inconsistent state if the database is shutting down
-                    return
-
                 try:
-                    # connection returned by a web worker
-                    TOTAL_CHECKED_OUT_DB_CONNECTIONS.labels(
-                        str(bind_key), str(connection_record.info["inet_server_addr"])
-                    ).dec()
+                    # reasons for failing this condition include being in an inconsistent state from e.g. the
+                    # database shutting down
+                    if "checkout_at" in connection_record.info and "request_data" in connection_record.info:
+                        # connection returned by a web worker
+                        TOTAL_CHECKED_OUT_DB_CONNECTIONS.add(
+                            -1,
+                            {
+                                "bind": str(bind_key),
+                                "inet_server_addr": str(connection_record.info["inet_server_addr"]),
+                            },
+                        )
 
-                    # duration that connection was held by a single web request
-                    duration = time.monotonic() - connection_record.info["checkout_at"]
+                        # duration that connection was held by a single web request
+                        duration = time.monotonic() - connection_record.info["checkout_at"]
 
-                    DB_CONNECTION_OPEN_DURATION_SECONDS.labels(
-                        connection_record.info["request_data"]["method"],
-                        connection_record.info["request_data"]["host"],
-                        connection_record.info["request_data"]["url_rule"],
-                        str(bind_key),
-                        str(connection_record.info["inet_server_addr"]),
-                    ).observe(duration)
+                        DB_CONNECTION_OPEN_DURATION_SECONDS.record(
+                            duration,
+                            {
+                                "method": connection_record.info["request_data"]["method"],
+                                "host": connection_record.info["request_data"]["host"],
+                                "path": connection_record.info["request_data"]["url_rule"],
+                                "bind": str(bind_key),
+                                "inet_server_addr": str(connection_record.info["inet_server_addr"]),
+                            },
+                        )
+
+                    cursor = dbapi_connection.cursor()
+                    # if we're using any advisory locks, we won't be wanting to hold them across checkin/checkout
+                    # (doing this last in case it fails, our metric bookkeeping etc has still been done)
+                    cursor.execute("SELECT pg_advisory_unlock_all()")
                 except Exception:
                     current_app.logger.exception("Exception caught for checkin event.")

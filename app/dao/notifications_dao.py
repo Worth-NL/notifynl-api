@@ -51,6 +51,7 @@ from app.constants import (
 from app.dao.dao_utils import autocommit
 from app.letters.utils import LetterPDFNotFound, find_letter_pdf_in_s3
 from app.letters_nl.constants import DELIVERED_ON_ACCEPTANCE
+from app.metrics.notification import increment_notifications_created
 from app.models import (
     FactNotificationStatus,
     KeyTypes,
@@ -154,6 +155,12 @@ def dao_create_notification(notification):
         notification.status = NOTIFICATION_CREATED
 
     db.session.add(notification)
+
+    increment_notifications_created(
+        key_type=notification.key_type,
+        notification_type=notification.notification_type,
+        service_id=notification.service_id,
+    )
 
 
 def _decide_permanent_temporary_failure(status, notification, detailed_status_code=None):
@@ -843,33 +850,6 @@ def dao_timeout_notifications(cutoff_time, limit=100000):
     return notifications
 
 
-def is_delivery_slow_for_providers(
-    created_within_minutes,
-    delivered_within_minutes,
-    threshold,
-):
-    """
-    Returns a dict of providers and whether they are currently slow or not. eg:
-    {
-        'mmg': True,
-        'firetext': False
-    }
-
-    A provider is considered slow if more than the `threshold` of their messages
-    sent in the last `created_within_minutes` minutes took over
-    `delivered_within_minutes` minutes to be delivered
-    """
-    providers_slow_delivery_reports = get_slow_text_message_delivery_reports_by_provider(
-        created_within_minutes, delivered_within_minutes
-    )
-
-    slow_providers = {}
-    for report in providers_slow_delivery_reports:
-        slow_providers[report.provider] = report.slow_ratio >= threshold
-
-    return slow_providers
-
-
 @dataclass
 class SlowProviderDeliveryReport:
     provider: str
@@ -1417,7 +1397,7 @@ def letters_missing_from_sending_bucket(
 
 def dao_precompiled_letters_still_pending_virus_check(
     max_minutes_ago_to_check: int,
-    min_minutes_ago_to_check: int = 10,
+    min_minutes_ago_to_check: int = 15,
 ):
     earliest_timestamp_to_check = datetime.utcnow() - timedelta(minutes=max_minutes_ago_to_check)
     latest_timestamp_to_check = datetime.utcnow() - timedelta(minutes=min_minutes_ago_to_check)

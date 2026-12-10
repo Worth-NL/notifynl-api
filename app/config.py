@@ -200,7 +200,7 @@ class Config:
     # Antivirus
     ANTIVIRUS_ENABLED = True
 
-    NOTIFY_EVENTLET_STATS = os.getenv("NOTIFY_EVENTLET_STATS", "0") == "1"
+    NOTIFY_GREENLET_STATS = os.getenv("NOTIFY_GREENLET_STATS", "0") == "1"
 
     ###########################
     # Default config values ###
@@ -212,6 +212,7 @@ class Config:
     NOTIFY_APP_NAME = "api"
 
     SQLALCHEMY_ENGINE_OPTIONS: dict[str, Any] = {
+        "pool_logging_name": "None",
         "pool_size": int(os.environ.get("SQLALCHEMY_POOL_SIZE", 5)),
         "pool_timeout": 30,
         "pool_recycle": 300,
@@ -227,6 +228,7 @@ class Config:
     SQLALCHEMY_BINDS["bulk"] = {
         **SQLALCHEMY_ENGINE_OPTIONS,
         **SQLALCHEMY_BINDS["bulk"],
+        "pool_logging_name": "bulk",
     }
 
     # allow different settings for connections that end up on the replica or primary
@@ -250,6 +252,8 @@ class Config:
     )
     DATABASE_STATEMENT_TIMEOUT_MS = int(os.getenv("DATABASE_STATEMENT_TIMEOUT_MS", 1_200_000))
     DATABASE_STATEMENT_TIMEOUT_REPLICA_MS = int(os.getenv("DATABASE_STATEMENT_TIMEOUT_REPLICA_MS", 1_200_000))
+
+    ENABLE_DATABASE_CONNECTION_CHECKOUT_OUTSIDE_CONTEXT_WARNING = True
 
     PAGE_SIZE = 50
     API_PAGE_SIZE = 250
@@ -463,10 +467,10 @@ class Config:
                 "schedule": crontab(hour=7, minute=0),
                 "options": {"queue": QueueNames.PERIODIC},
             },
-            "check-if-letters-still-pending-virus-check-ten-minutely": {
+            "check-if-letters-still-pending-virus-check-fifteen-minutely": {
                 "task": "check-if-letters-still-pending-virus-check",
-                "schedule": crontab(minute="*/10"),
-                # check last two hours, every ten minutes
+                "schedule": crontab(minute="*/15"),
+                # check last two hours, every fifteen minutes
                 "kwargs": {"max_minutes_ago_to_check": 120},
                 "options": {"queue": QueueNames.PERIODIC},
             },
@@ -549,6 +553,10 @@ class Config:
     # we can set celeryd_prefetch_multiplier to be 1 for celery apps which handle only long running tasks
     if os.getenv("CELERYD_PREFETCH_MULTIPLIER"):
         CELERY["worker_prefetch_multiplier"] = os.getenv("CELERYD_PREFETCH_MULTIPLIER")
+
+    if os.getenv("CELERYD_WORKER_SOFT_SHUTDOWN_TIMEOUT"):
+        CELERY["worker_soft_shutdown_timeout"] = float(os.getenv("CELERYD_WORKER_SOFT_SHUTDOWN_TIMEOUT", ""))
+        CELERY["worker_enable_soft_shutdown_on_idle"] = True
 
     SENDING_NOTIFICATIONS_TIMEOUT_PERIOD = 259200  # 3 days
 

@@ -33,8 +33,8 @@ from app.dao.provider_details_dao import (
     dao_reduce_sms_provider_priority,
 )
 from app.exceptions import NotificationTechnicalFailureException
+from app.metrics.notification import record_international_sms, record_send_duration
 from app.models import Notification
-from app.otel_metrics.notification import record_international_sms, record_send_duration
 from app.serialised_models import SerialisedOrganisation, SerialisedProviders, SerialisedService, SerialisedTemplate
 
 
@@ -103,7 +103,9 @@ def send_sms_to_provider(notification: Notification) -> None:
                     if redis_store.exceeded_rate_limit(
                         f"{provider.name}-error-rate", SMS_PROVIDER_ERROR_THRESHOLD, SMS_PROVIDER_ERROR_INTERVAL
                     ):
-                        dao_reduce_sms_provider_priority(provider.name, time_threshold=timedelta(minutes=1))
+                        dao_reduce_sms_provider_priority(
+                            provider.name, time_threshold=timedelta(seconds=SMS_PROVIDER_ERROR_INTERVAL)
+                        )
                         current_app.logger.warning(
                             "Error threshold exceeded for provider %s",
                             provider.name,

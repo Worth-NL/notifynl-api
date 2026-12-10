@@ -2,7 +2,6 @@ import uuid
 from datetime import datetime
 
 from flask import current_app
-from gds_metrics import Histogram
 from notifications_utils.clients import redis
 from notifications_utils.formatters import strip_and_remove_obscure_whitespace
 from notifications_utils.recipient_validation.email_address import (
@@ -40,11 +39,6 @@ from app.utils import (
     try_download_template_email_file_from_s3,
 )
 from app.v2.errors import BadRequestError, QrCodeTooLongError
-
-REDIS_GET_AND_INCR_DAILY_LIMIT_DURATION_SECONDS = Histogram(
-    "redis_get_and_incr_daily_limit_duration_seconds",
-    "Time taken to get and possibly incremement the daily limit cache key",
-)
 
 
 def create_content_for_notification(template, personalisation, recipient):
@@ -185,10 +179,11 @@ def persist_notification(
             five_digit_prefix = str(number.number.national_number)[:5]
             if number.is_number_in_S7_protected_range() and not number.is_tv_number(number.number):
                 current_app.logger.info(
-                    "Service %s tried to send to UK mobile number in ofcom protected range. Prefix without leading zero: %s",  # noqa: E501
+                    "Service %s tried to send to UK mobile number in ofcom protected range. Prefix without leading zero: %s. API key type: %s",  # noqa: E501
                     service.id,
                     five_digit_prefix,
-                    extra={"service_id": service.id, "five_digit_prefix": five_digit_prefix},
+                    key_type,
+                    extra={"service_id": service.id, "five_digit_prefix": five_digit_prefix, "key_type": key_type},
                 )
         except InvalidPhoneError:
             current_app.logger.info("Could not parse number")
