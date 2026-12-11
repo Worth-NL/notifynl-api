@@ -23,7 +23,7 @@ notifications-python-client~=12.1
 
 # Run `make bump-utils` to update to the latest version
 # [NOTIFYNL] Commit on the utils sync branch until the 103.0.0 tag exists (ADR cross-cutting 0015)
-notifications-utils @ git+https://github.com/Worth-NL/notifynl-utils.git@c32a35704064ffea4f1be474cd4a4ea3f86a2852
+notifications-utils @ git+https://github.com/Worth-NL/notifynl-utils.git@103.0.0
 
 sentry-sdk[flask,celery,sqlalchemy]==2.35.0
 wheel>=0.46.2  # Can be removed after merge of https://github.com/click-contrib/click-datetime/pull/13
