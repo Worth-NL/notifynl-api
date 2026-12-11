@@ -10,7 +10,7 @@ from app.clients.letter import (
 )
 from app.clients.letter.pingen import PingenClient
 from app.clients.letter.rest_endpoint import RestEndpointLetterClient
-from app.otel_metrics.provider import _request_duration
+from app.metrics.provider import _request_duration
 
 
 class FakeLetterClient(LetterClient):

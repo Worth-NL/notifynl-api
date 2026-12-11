@@ -914,3 +914,4 @@ application.log.json
 
 ### Vulnerability scan ###
 .vulnerability-scan/
+celerybeat-schedule-*

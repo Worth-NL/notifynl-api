@@ -46,6 +46,16 @@ def dvla_authenticate(rmock):
     rmock.request("POST", "https://test-dvla-api.com/thirdparty-access/v1/authenticate", json={"id-token": token})
 
 
+@pytest.fixture
+def dvla_upload(rmock):
+    rmock.get(
+        f"{current_app.config['DVLA_API_BASE_URL']}/print-request/v1/print/files/upload-url",
+        json={"uploadId": "upload_id", "uploadUrl": "https://s3bucketaddress/upload_id"},
+        status_code=200,
+    )
+    return rmock.put("https://s3bucketaddress/upload_id", status_code=200)
+
+
 def test_format_create_print_job_json_adds_despatchMethod_key_for_first_class_post(dvla_client):
     formatted_json = dvla_client._format_create_print_job_json(
         notification_id="my_notification_id",
@@ -55,14 +65,14 @@ def test_format_create_print_job_json_adds_despatchMethod_key_for_first_class_po
         postage="netherlands",
         service_id="my_service_id",
         organisation_id="my_organisation_id",
-        pdf_file=b"pdf_content",
+        upload_id="my_upload_id",
         callback_url="/my-callback",
     )
 
     assert formatted_json["standardParams"]["despatchMethod"] == "NETHERLANDS"
 
 
-def test_send_domestic_letter(dvla_client, dvla_authenticate, rmock):
+def test_send_domestic_letter(dvla_client, dvla_authenticate, dvla_upload, rmock):
     print_mock = rmock.post(
         f"{current_app.config['DVLA_API_BASE_URL']}/print-request/v1/print/jobs",
         json={"id": "noti_id"},
@@ -82,6 +92,7 @@ def test_send_domestic_letter(dvla_client, dvla_authenticate, rmock):
     )
 
     assert response == {"id": "noti_id"}
+    assert dvla_upload.last_request.body == b"pdf"
 
     assert print_mock.last_request.json() == {
         "id": "noti_id",
@@ -95,7 +106,6 @@ def test_send_domestic_letter(dvla_client, dvla_authenticate, rmock):
             "address": {"unstructuredAddress": {"line1": "address", "postcode": "1234 AB  CITY"}},
         },
         "customParams": [
-            {"key": "pdfContent", "value": "cGRm"},
             {"key": "organisationIdentifier", "value": "org_id"},
             {"key": "serviceIdentifier", "value": "service_id"},
         ],
@@ -103,6 +113,7 @@ def test_send_domestic_letter(dvla_client, dvla_authenticate, rmock):
             "target": "https://www.example.com?token=1234",
             "retryParams": {"enabled": True, "maxRetryWindow": 10800},
         },
+        "fileParams": [{"fileId": "noti_id", "uploadId": "upload_id"}],
     }
 
     request_headers = print_mock.last_request.headers
@@ -113,7 +124,7 @@ def test_send_domestic_letter(dvla_client, dvla_authenticate, rmock):
     assert request_headers["Authorization"]
 
 
-def test_send_bfpo_letter_returns_default(dvla_client, dvla_authenticate, rmock):
+def test_send_bfpo_letter_returns_default(dvla_client, dvla_authenticate, dvla_upload, rmock):
     print_mock = rmock.post(
         f"{current_app.config['DVLA_API_BASE_URL']}/print-request/v1/print/jobs",
         json={"id": "noti_id"},
@@ -133,6 +144,7 @@ def test_send_bfpo_letter_returns_default(dvla_client, dvla_authenticate, rmock)
     )
 
     assert response == {"id": "noti_id"}
+    assert dvla_upload.last_request.body == b"pdf"
 
     assert print_mock.last_request.json() == {
         "id": "noti_id",
@@ -146,7 +158,6 @@ def test_send_bfpo_letter_returns_default(dvla_client, dvla_authenticate, rmock)
             "address": {"unstructuredAddress": {"line1": "bfpo address", "postcode": "1234 AB  CITY"}},
         },
         "customParams": [
-            {"key": "pdfContent", "value": "cGRm"},
             {"key": "organisationIdentifier", "value": "org_id"},
             {"key": "serviceIdentifier", "value": "service_id"},
         ],
@@ -154,6 +165,7 @@ def test_send_bfpo_letter_returns_default(dvla_client, dvla_authenticate, rmock)
             "target": "https://www.example.com?token=1234",
             "retryParams": {"enabled": True, "maxRetryWindow": 10800},
         },
+        "fileParams": [{"fileId": "noti_id", "uploadId": "upload_id"}],
     }
 
     request_headers = print_mock.last_request.headers
@@ -217,7 +229,7 @@ def test_format_create_print_job_json_formats_address_lines(dvla_client, address
         postage="first",
         service_id="my_service_id",
         organisation_id="my_organisation_id",
-        pdf_file=b"pdf_content",
+        upload_id="my_upload_id",
         callback_url="/my-callback",
     )
 
@@ -244,7 +256,7 @@ def test_format_create_print_job_json_adds_despatchMethod_key_for_economy_class_
         postage=postage,
         service_id="my_service_id",
         organisation_id="my_organisation_id",
-        pdf_file=b"pdf_content",
+        upload_id="my_upload_id",
         callback_url="/my-callback",
     )
 

@@ -13,13 +13,14 @@ from unittest.mock import call
 
 import pytest
 
-from app.constants import EMAIL_TYPE
+from app.constants import EMAIL_TYPE, INTERNATIONAL_SMS_TYPE, SMS_TYPE
 from app.dao import templates_dao
 from app.dao.service_sms_sender_dao import dao_update_service_sms_sender
 from app.models import Notification
 from app.schema_validation import validate
 from app.v2.notifications.notification_schemas import post_sms_response
 from tests.app.db import (
+    create_service,
     create_service_sms_sender,
     create_service_with_inbound_number,
     create_template,
@@ -143,7 +144,9 @@ def test_should_cache_template_lookups_in_memory_nl(mocker, api_client_request, 
     assert Notification.query.count() == 5
 
 
-def test_should_cache_template_and_service_in_redis_nl(mocker, api_client_request, sample_template):
+def test_should_cache_template_and_service_in_redis_nl(
+    mocker, api_client_request, sample_template, mock__record_service_api_key_usage
+):
     from app.schemas import service_schema, template_schema
 
     mock_redis_get = mocker.patch(
@@ -190,9 +193,12 @@ def test_should_cache_template_and_service_in_redis_nl(mocker, api_client_reques
     assert templates_call[0][0] == expected_templates_key
     assert json.loads(templates_call[0][1]) == {"data": template_dict}
     assert templates_call[1]["ex"] == 2_419_200
+    assert mock__record_service_api_key_usage.called is True
 
 
-def test_should_return_template_if_found_in_redis_nl(mocker, api_client_request, sample_template):
+def test_should_return_template_if_found_in_redis_nl(
+    mocker, api_client_request, sample_template, mock__record_service_api_key_usage
+):
     from app.schemas import service_schema, template_schema
 
     service_dict = service_schema.dump(sample_template.service)
@@ -294,3 +300,22 @@ def test_post_email_notification_response_has_sanitised_content_info_for_emails_
     )
 
     assert ("sanitised_content" in response) == has_sanitised_content
+
+
+@pytest.mark.parametrize("phone_number", ["+447700900000", "+447700900111", "+447700900222"])
+@pytest.mark.parametrize("restricted", [True, False])
+def test_post_notification_allows_simulated_recipients_with_team_key(
+    notify_db_session, api_client_request, restricted, phone_number
+):
+    # The simulated numbers are UK numbers, which are international in NotifyNL
+    service = create_service(restricted=restricted, service_permissions=[SMS_TYPE, INTERNATIONAL_SMS_TYPE])
+    template = create_template(service=service, template_type=SMS_TYPE)
+
+    api_client_request.post(
+        service.id,
+        "v2_notifications.post_notification",
+        notification_type=SMS_TYPE,
+        _api_key_type="team",
+        _data={"phone_number": phone_number, "template_id": template.id},
+        _expected_status=201,
+    )

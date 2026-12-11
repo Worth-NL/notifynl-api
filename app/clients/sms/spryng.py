@@ -4,7 +4,7 @@ import logging
 from requests import RequestException, request
 
 from app.clients.sms import SmsClient, SmsClientResponseException
-from app.otel_metrics.provider import record_request_duration
+from app.metrics.provider import record_request_duration
 
 logger = logging.getLogger(__name__)
 

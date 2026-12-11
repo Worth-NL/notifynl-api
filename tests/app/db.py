@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from app import db
 from app.constants import DEFAULT_POSTAGE, EMAIL_TYPE, KEY_TYPE_NORMAL, LETTER_TYPE, MOBILE_TYPE, SMS_TYPE
 from app.dao import fact_processing_time_dao
+from app.dao.api_key_dao import create_api_key_hourly_usage_record_dao
 from app.dao.email_branding_dao import dao_create_email_branding
 from app.dao.inbound_sms_dao import dao_create_inbound_sms
 from app.dao.invited_org_user_dao import save_invited_org_user
@@ -42,6 +43,7 @@ from app.models import (
     EmailBranding,
     FactBilling,
     FactNotificationStatus,
+    FactNotificationStatusLive,
     FactProcessingTime,
     InboundNumber,
     InboundSms,
@@ -778,6 +780,41 @@ def create_ft_notification_status(
     return data
 
 
+def create_ft_notification_status_live(
+    bst_date,
+    notification_type="sms",
+    service=None,
+    template=None,
+    job=None,
+    key_type="normal",
+    notification_status="delivered",
+    count=1,
+):
+    if job:
+        template = job.template
+    if template:
+        service = template.service
+        notification_type = template.template_type
+    else:
+        if not service:
+            service = create_service()
+        template = create_template(service=service, template_type=notification_type)
+
+    data = FactNotificationStatusLive(
+        bst_date=bst_date,
+        template_id=template.id,
+        service_id=service.id,
+        job_id=job.id if job else uuid.UUID(int=0),
+        notification_type=notification_type,
+        key_type=key_type,
+        notification_status=notification_status,
+        notification_count=count,
+    )
+    db.session.add(data)
+    db.session.commit()
+    return data
+
+
 def create_process_time(bst_date="2021-03-01", messages_total=35, messages_within_10_secs=34):
     data = FactProcessingTime(
         bst_date=bst_date, messages_total=messages_total, messages_within_10_secs=messages_within_10_secs
@@ -1347,3 +1384,10 @@ def create_report_request(
     )
 
     return dao_create_report_request(report_request)
+
+
+def create_api_key_usage_record(service_id, api_key_id, usage_hour=None, endpoint="v2_notifications.post_notification"):
+    usage_hour = datetime(2026, 9, 1, 10, 0, 0) if not usage_hour else usage_hour
+    return create_api_key_hourly_usage_record_dao(
+        service_id=service_id, api_key_id=api_key_id, endpoint=endpoint, usage_hour=usage_hour
+    )

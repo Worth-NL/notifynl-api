@@ -27,7 +27,7 @@ from app.constants import (
     ServiceCallbackTypes,
 )
 from app.dao.templates_messagebox_dao import get_messagebox_template
-from app.otel_metrics.service_callback import _service_callback_forward_duration
+from app.metrics.service_callback import _service_callback_forward_duration
 from app.utils import DATETIME_FORMAT
 from tests.app.db import (
     create_api_key,

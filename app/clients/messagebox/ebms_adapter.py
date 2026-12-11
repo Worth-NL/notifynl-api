@@ -12,7 +12,7 @@ from ebms_adapter_client.client import EbmsAdapterClient as EbmsCoreClient
 from ebms_adapter_client.exceptions import BerichtenboxValidationError, EbmsAdapterError, EbmsBadRequestError
 
 from app.clients.messagebox import MessageboxClient, MessageboxClientException, MessageboxClientNonRetryableException
-from app.otel_metrics.provider import record_request_duration
+from app.metrics.provider import record_request_duration
 
 logger = logging.getLogger(__name__)
 
