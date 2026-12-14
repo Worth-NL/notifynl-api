@@ -17,8 +17,10 @@ from app import redis_store
 from app.celery.letters_pdf_tasks import get_pdf_for_templated_letter
 from app.celery.provider_tasks import deliver_email, deliver_sms
 from app.celery.scheduled_tasks import (
+    SMS_SLOW_DELIVERY_BANDS,
     check_if_letters_still_pending_virus_check,
     generate_sms_delivery_stats,
+    switch_current_sms_provider_on_slow_delivery,
 )
 from app.celery.scheduled_tasks_nl import (
     MAX_CONSECUTIVE_ENQUEUE_FAILURES,
@@ -658,6 +660,124 @@ def test_generate_sms_delivery_stats(slow_delivery_config_option, expect_check_s
         ),
         key=_observation_key,
     )
+
+
+def _banded_reports(provider_name, slow_ratios):
+    """One report per band of SMS_SLOW_DELIVERY_BANDS, shortest band first, with the given slow ratios."""
+    return tuple(
+        BandedSlowProviderDeliveryReport(
+            provider=provider_name,
+            slow_ratio=slow_ratio,
+            slow_notifications=round(slow_ratio * 100),
+            total_notifications=100,
+            sent_after_ago=sent_after_ago,
+            delivered_within=delivered_within,
+        )
+        for slow_ratio, (delivered_within, sent_after_ago) in zip(
+            slow_ratios, sorted(SMS_SLOW_DELIVERY_BANDS), strict=True
+        )
+    )
+
+
+def _run_switch_task(mocker, spryng_ratios, firetext_ratios):
+    mocker.patch(
+        "app.celery.scheduled_tasks.get_banded_slow_text_message_delivery_reports_by_provider",
+        return_value={
+            "spryng": _banded_reports("spryng", spryng_ratios),
+            "firetext": _banded_reports("firetext", firetext_ratios),
+        },
+    )
+    mock_reduce_priority = mocker.patch("app.celery.scheduled_tasks.dao_reduce_sms_provider_priority")
+    weighted_metric_deque = deque()
+    mocker.patch(
+        "app.metrics.provider._sms_banded_not_delivered_within_weighted_next_observations_deque",
+        new=weighted_metric_deque,
+    )
+
+    assert switch_current_sms_provider_on_slow_delivery() is None
+
+    return mock_reduce_priority.mock_calls, tuple(weighted_metric_deque)
+
+
+@pytest.mark.parametrize(
+    "spryng_ratios, firetext_ratios, expected_slow_providers",
+    (
+        # nothing is slow
+        ((0, 0, 0, 0, 0), (0, 0, 0, 0, 0), []),
+        # the 4 minute band is at the threshold
+        ((0, 0, 0, 0.15, 0), (0, 0, 0, 0, 0), ["spryng"]),
+        # the 4 minute band is just under the threshold
+        ((0, 0, 0, 0.149, 0), (0, 0, 0, 0, 0), []),
+        # messages that are late after 30 seconds to 2 minutes do not count, upstream would switch here
+        ((1.0, 1.0, 1.0, 0, 0), (0, 0, 0, 0, 0), []),
+        # the 8 minute band does not decide on its own
+        ((0, 0, 0, 0, 1.0), (0, 0, 0, 0, 0), []),
+        # a provider that is slow while the other is not is reduced, whichever it is
+        ((0, 0, 0, 0, 0), (0, 0, 0, 0.3, 0), ["firetext"]),
+        # when both are slow nothing changes
+        ((0, 0, 0, 0.5, 0), (0, 0, 0, 0.3, 0), []),
+    ),
+)
+def test_switch_current_sms_provider_on_slow_delivery_decides_on_the_four_minute_band(
+    spryng_ratios, firetext_ratios, expected_slow_providers, mocker
+):
+    reduce_priority_calls, weighted_metric = _run_switch_task(mocker, spryng_ratios, firetext_ratios)
+
+    assert reduce_priority_calls == [
+        call(name, time_threshold=timedelta(seconds=300)) for name in expected_slow_providers
+    ]
+    # the weighted value is the 4 minute band's ratio, the other bands have no weight
+    assert weighted_metric == (
+        Observation(pytest.approx(spryng_ratios[3]), {"provider.name": "spryng"}),
+        Observation(pytest.approx(firetext_ratios[3]), {"provider.name": "firetext"}),
+    )
+
+
+@pytest.fixture
+def upstream_slow_delivery_rule(mocker):
+    """Upstream's equal weights and threshold, so the tests of how the weights work do not depend on NL's."""
+    mocker.patch("app.celery.scheduled_tasks.SMS_SLOW_DELIVERY_THRESHOLD", new=0.2)
+    return dict.fromkeys(SMS_SLOW_DELIVERY_BANDS, 1.0)
+
+
+def test_switch_current_sms_provider_on_slow_delivery_altered_weights(upstream_slow_delivery_rule, mocker):
+    weights = upstream_slow_delivery_rule
+    weights[(timedelta(seconds=120), timedelta(seconds=240))] = 0.01
+    weights[(timedelta(seconds=240), timedelta(seconds=480))] = 100.0
+    mocker.patch("app.celery.scheduled_tasks.SMS_SLOW_DELIVERY_BANDS", new=weights)
+
+    reduce_priority_calls, weighted_metric = _run_switch_task(
+        mocker, (0.6, 0.06, 0.8, 0.0, 0.5), (0.1, 0.2, 0.05, 0.25, 0.0)
+    )
+
+    assert weighted_metric == (
+        Observation(pytest.approx(0.0113387), {"provider.name": "spryng"}),
+        Observation(pytest.approx(0.2456121), {"provider.name": "firetext"}),
+    )
+    # the heavy 4 minute band flips the outcome that equal weights would give
+    assert reduce_priority_calls == [call("firetext", time_threshold=timedelta(seconds=300))]
+
+
+@pytest.mark.parametrize("scale_weights", (False, True))
+def test_switch_current_sms_provider_on_slow_delivery_scaled_weights(
+    scale_weights, upstream_slow_delivery_rule, mocker
+):
+    scale = 10 if scale_weights else 1
+    mocker.patch(
+        "app.celery.scheduled_tasks.SMS_SLOW_DELIVERY_BANDS",
+        new={band: weight * scale for band, weight in upstream_slow_delivery_rule.items()},
+    )
+
+    reduce_priority_calls, weighted_metric = _run_switch_task(
+        mocker, (0.6, 0.06, 0.8, 0.0, 0.5), (0.1, 0.2, 0.05, 0.25, 0.0)
+    )
+
+    # the same result whether the weights are scaled or not
+    assert weighted_metric == (
+        Observation(pytest.approx(0.392), {"provider.name": "spryng"}),
+        Observation(pytest.approx(0.12), {"provider.name": "firetext"}),
+    )
+    assert reduce_priority_calls == [call("spryng", time_threshold=timedelta(seconds=300))]
 
 
 class FakeRedis:

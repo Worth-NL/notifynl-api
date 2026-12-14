@@ -101,6 +101,23 @@ reason = "results also include Spryng, see test_scheduled_tasks_nl.py"
 twin = ["tests/app/celery/test_scheduled_tasks_nl.py::test_generate_sms_delivery_stats"]
 
 [[test]]
+nodeid = "tests/app/celery/test_scheduled_tasks.py::test_switch_current_sms_provider_on_slow_delivery"
+reason = "NL decides on the 4 minute band only, with a threshold of 0.15 (ADR upstream-divergences 0090)"
+counterpart = [
+    "tests/app/celery/test_scheduled_tasks_nl.py::test_switch_current_sms_provider_on_slow_delivery_decides_on_the_four_minute_band",
+]
+
+[[test]]
+nodeid = "tests/app/celery/test_scheduled_tasks.py::test_switch_current_sms_provider_on_slow_delivery_altered_weights"
+reason = "NL's weights differ, so the twin sets upstream's weights first"
+twin = ["tests/app/celery/test_scheduled_tasks_nl.py::test_switch_current_sms_provider_on_slow_delivery_altered_weights"]
+
+[[test]]
+nodeid = "tests/app/celery/test_scheduled_tasks.py::test_switch_current_sms_provider_on_slow_delivery_scaled_weights"
+reason = "NL's weights differ, so the twin sets upstream's weights first"
+twin = ["tests/app/celery/test_scheduled_tasks_nl.py::test_switch_current_sms_provider_on_slow_delivery_scaled_weights"]
+
+[[test]]
 nodeid = "tests/app/celery/test_scheduled_tasks.py::test_zendesk_new_email_branding_report"
 reason = "Zendesk change"
 

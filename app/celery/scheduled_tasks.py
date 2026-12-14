@@ -191,16 +191,18 @@ def delete_invitations():
 
 # mapping of (delivered_within timedelta, sent_after_ago timedelta) -> relative weighting float
 SMS_SLOW_DELIVERY_BANDS: Final[Mapping[tuple[timedelta, timedelta], float]] = {
-    (timedelta(seconds=30), timedelta(seconds=60)): 1.0,
-    (timedelta(seconds=60), timedelta(seconds=120)): 1.0,
-    (timedelta(seconds=120), timedelta(seconds=240)): 1.0,
+    # [NOTIFYNL] Only the 4 minute band decides, the closest to the 5 minute limit of the rule before upstream's
+    # bands. The other bands keep a weight of 0.0, so they are still recorded as metrics (ADR upstream 0090).
+    (timedelta(seconds=30), timedelta(seconds=60)): 0.0,
+    (timedelta(seconds=60), timedelta(seconds=120)): 0.0,
+    (timedelta(seconds=120), timedelta(seconds=240)): 0.0,
     (timedelta(seconds=240), timedelta(seconds=480)): 1.0,
-    (timedelta(seconds=480), timedelta(seconds=960)): 1.0,
-    # yes, they're all 1.0 (for now)
+    (timedelta(seconds=480), timedelta(seconds=960)): 0.0,
 }
 # the weighted average of bands' slow-delivery proportions will be compared against this
 # threshold to determine the combined "slow delivery"
-SMS_SLOW_DELIVERY_THRESHOLD: Final[float] = 0.2
+# [NOTIFYNL] 0.15 as before upstream's bands (upstream: 0.2)
+SMS_SLOW_DELIVERY_THRESHOLD: Final[float] = 0.15
 
 
 @notify_celery.task(name="switch-current-sms-provider-on-slow-delivery")
