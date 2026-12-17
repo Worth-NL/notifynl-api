@@ -34,7 +34,7 @@ from app.constants import (
     NOTIFICATION_PENDING_VIRUS_CHECK,
 )
 from app.dao.notifications_dao import BandedSlowProviderDeliveryReport, SlowProviderDeliveryReport
-from app.models import Notification
+from app.models import Notification, ProviderDetails
 from tests.app.db import (
     create_notification,
     create_template,
@@ -210,7 +210,15 @@ def _observation_key(obs):
         ),
     ),
 )
-def test_generate_sms_delivery_stats(slow_delivery_config_option, expect_check_slow_delivery, notify_api, mocker):
+def test_generate_sms_delivery_stats(
+    slow_delivery_config_option, expect_check_slow_delivery, notify_api, mocker, restore_provider_details
+):
+    # The provider metrics report the rows as they are. restore_provider_details gives them the priorities asserted
+    # below and puts the rows back afterwards, which leaves updated_at to set here.
+    ProviderDetails.query.filter(ProviderDetails.notification_type == "sms").update(
+        {"updated_at": datetime(2016, 1, 1)}
+    )
+
     mock_undelivered_notification_age_metric_deque = deque()
     mocker.patch(
         "app.metrics.notification._undelivered_notification_age_next_observations_deque",
