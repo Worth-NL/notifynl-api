@@ -670,6 +670,26 @@ def test_generate_sms_delivery_stats(
     )
 
 
+# The migrations leave updated_at empty until something changes the provider
+def test_generate_sms_delivery_stats_reports_no_updated_at_for_a_provider_never_updated(
+    notify_api, mocker, restore_provider_details
+):
+    ProviderDetails.query.filter(ProviderDetails.notification_type == "sms").update(
+        {"updated_at": datetime(2016, 1, 1)}
+    )
+    ProviderDetails.query.filter(ProviderDetails.identifier == "firetext").update({"updated_at": None})
+    updated_at_metric = deque()
+    mocker.patch("app.metrics.provider._updated_at_next_observations_deque", new=updated_at_metric)
+    info_metric = deque()
+    mocker.patch("app.metrics.provider._info_next_observations_deque", new=info_metric)
+
+    generate_sms_delivery_stats()
+
+    assert sorted(o.attributes["provider.name"] for o in updated_at_metric) == ["mmg", "spryng"]
+    # the providers after the one without a date are still reported
+    assert sorted(o.attributes["provider.name"] for o in info_metric) == ["firetext", "mmg", "spryng"]
+
+
 def _banded_reports(provider_name, slow_ratios):
     """One report per band of SMS_SLOW_DELIVERY_BANDS, shortest band first, with the given slow ratios."""
     return tuple(

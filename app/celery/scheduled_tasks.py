@@ -330,7 +330,8 @@ def generate_sms_delivery_stats() -> None:
 
     for provider in get_provider_details_by_notification_type(SMS_TYPE, False):
         record_priority(provider.priority, provider.identifier)
-        record_updated_at(provider.updated_at, provider.identifier)
+        if provider.updated_at:  # [NOTIFYNL] empty until something changes a provider that NL migrations added
+            record_updated_at(provider.updated_at, provider.identifier)
         record_info(provider.identifier, provider.active, provider.supports_international, provider.notification_type)
 
     timedelta_buckets = tuple(timedelta(seconds=s) for s in UNDELIVERED_NOTIFICATION_AGE_HISTOGRAM_BUCKETS)
