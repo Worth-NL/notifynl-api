@@ -67,10 +67,18 @@ def config_without_stub_env(monkeypatch):
     # a fresh copy of the module with the stubbed variables unset, leaving app.config itself untouched
     for name in STUBBED_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
+    return _fresh_config_module()
+
+
+def _fresh_config_module():
     spec = importlib.util.spec_from_file_location("config_without_stub_env", app.config.__file__)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _nl_configs(config):
+    return (config.ConfigNL, config.DevNL, config.TestNL, config.AccNL, config.ProdNL)
 
 
 def test_local_development_sends_third_party_calls_to_the_local_stub(config_without_stub_env):
@@ -151,6 +159,21 @@ def test_every_nl_environment_exits_the_worker_on_broker_connection_loss(config_
     ):
         assert config.CELERY["broker_connection_retry"] is False
         assert config.CELERY["broker_connection_retry_on_startup"] is True
+
+
+def test_every_nl_environment_recycles_pool_processes_above_the_configured_memory(monkeypatch):
+    # a pool process is replaced after its task once it passes the limit, before the container is OOMKilled mid-task
+    monkeypatch.setenv("CELERYD_WORKER_MAX_MEMORY_PER_CHILD", "350000")
+
+    for config in _nl_configs(_fresh_config_module()):
+        assert config.CELERY["worker_max_memory_per_child"] == 350000
+
+
+def test_pool_processes_have_no_memory_limit_unless_the_deployment_sets_one(monkeypatch):
+    monkeypatch.delenv("CELERYD_WORKER_MAX_MEMORY_PER_CHILD", raising=False)
+
+    for config in _nl_configs(_fresh_config_module()):
+        assert "worker_max_memory_per_child" not in config.CELERY
 
 
 def test_every_nl_environment_replays_created_notifications_with_the_nl_task(config_without_stub_env):
