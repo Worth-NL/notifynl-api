@@ -12,7 +12,7 @@ from app.clients.letter import (
 )
 from app.constants import LETTER_TYPE
 from app.letters_nl.constants import LETTER_PROVIDER_PINGEN
-from app.otel_metrics.provider import record_request_duration
+from app.metrics.provider import record_request_duration
 
 # Pingen API v2, see https://api.pingen.com/documentation
 JSON_API = "application/vnd.api+json"

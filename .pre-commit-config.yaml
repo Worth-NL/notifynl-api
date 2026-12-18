@@ -1,4 +1,4 @@
-# This file was automatically copied from notifications-utils@102.0.0
+# This file was automatically copied from notifications-utils@103.0.0
 
 repos:
 - repo: https://github.com/pre-commit/pre-commit-hooks
@@ -9,7 +9,7 @@ repos:
   - id: check-yaml
   - id: debug-statements
 - repo: https://github.com/charliermarsh/ruff-pre-commit
-  rev: 'v0.15.2'
+  rev: 'v0.17.4'
   hooks:
     - id: ruff
       args: [--fix, --exit-non-zero-on-fix]
@@ -18,13 +18,7 @@ repos:
   # uv version.
   rev: 0.12.3
   hooks:
-    - id: pip-compile
-      name: pip-compile requirements.in
-      args: [requirements.in, -o, requirements.txt]
-    - id: pip-compile
-      name: pip-compile requirements_for_test.in
-      args: [requirements_for_test.in, -o, requirements_for_test.txt]
-      files: ^requirements_for_test\.(in|txt)$
+    # [NOTIFYNL] only the NL lockfiles are compiled: upstream's stay as upstream ships them
     - id: pip-compile
       name: pip-compile requirements_nl.in
       args: [requirements_nl.in, -o, requirements_nl.txt]

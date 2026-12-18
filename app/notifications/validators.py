@@ -4,7 +4,6 @@ from math import ceil
 
 from ebms_adapter_client.berichtenbox import MAX_PERSONALISED_ATTACHMENT_BYTES
 from flask import current_app
-from gds_metrics.metrics import Histogram
 from notifications_utils import SMS_CHAR_COUNT_LIMIT
 from notifications_utils.clients.redis import daily_limit_cache_key
 from notifications_utils.recipient_validation.email_address import validate_and_format_email_address
@@ -17,6 +16,7 @@ from sqlalchemy.orm.exc import NoResultFound
 
 from app import redis_store
 from app.constants import (
+    BLOCK_OFCOM_PROTECTED_BLOCK,
     EMAIL_TYPE,
     INTERNATIONAL_LETTERS,
     INTERNATIONAL_SMS_TYPE,
@@ -46,12 +46,6 @@ from app.v2.errors import (
     ValidationError,
 )
 
-REDIS_EXCEEDED_RATE_LIMIT_DURATION_SECONDS = Histogram(
-    "redis_exceeded_rate_limit_duration_seconds",
-    "Time taken to check rate limit",
-    ["algorithm"],
-)
-
 
 def check_service_over_api_rate_limit(service, key_type):
     if not current_app.config["API_RATE_LIMIT_ENABLED"]:
@@ -64,19 +58,18 @@ def check_service_over_api_rate_limit(service, key_type):
 
 
 def token_bucket_rate_limit_exceeded(service, key_type):
-    with REDIS_EXCEEDED_RATE_LIMIT_DURATION_SECONDS.labels(algorithm="token_bucket").time():
-        remaining = redis_store.get_remaining_bucket_tokens(
-            key=f"{service.id}-tokens-{key_type}",
-            replenish_per_sec=service.rate_limit / SECONDS_IN_1_MINUTE,
-            bucket_max=min(ceil(service.rate_limit / 3) + 1, TOKEN_BUCKET_MAX),
-            bucket_min=TOKEN_BUCKET_MIN,
-        )
+    remaining = redis_store.get_remaining_bucket_tokens(
+        key=f"{service.id}-tokens-{key_type}",
+        replenish_per_sec=service.rate_limit / SECONDS_IN_1_MINUTE,
+        bucket_max=min(ceil(service.rate_limit / 3) + 1, TOKEN_BUCKET_MAX),
+        bucket_min=TOKEN_BUCKET_MIN,
+    )
 
-        if remaining is None:
-            # we have troubles reaching redis and should allow this
-            return False
+    if remaining is None:
+        # we have troubles reaching redis and should allow this
+        return False
 
-        return remaining < 1
+    return remaining < 1
 
 
 def get_daily_rate_limit_value(service, key_type, notification_type):
@@ -231,6 +224,7 @@ def validate_and_return_extended_phone_number_info(service, send_to, key_type, c
         phone_number.validate(
             allow_international_number=service.has_permission(INTERNATIONAL_SMS_TYPE),
             allow_uk_landline=service.has_permission(SMS_TO_UK_LANDLINES),
+            block_ofcom_protected_blocks=service.has_permission(BLOCK_OFCOM_PROTECTED_BLOCK),
         )
 
         recipient_data = _get_extended_phone_number_info(phone_number, send_to)

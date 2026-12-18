@@ -1,4 +1,5 @@
 from flask import current_app
+from sqlalchemy import select
 from sqlalchemy.orm import Session, scoped_session
 from sqlalchemy.sql.expression import func
 
@@ -13,6 +14,7 @@ from app.dao.organisation_user_permissions_dao import organisation_user_permissi
 from app.models import (
     Domain,
     EmailBranding,
+    LetterBranding,
     Organisation,
     OrganisationPermission,
     OrganisationUserPermissions,
@@ -27,7 +29,7 @@ def dao_get_organisations():
 
 
 def dao_get_organisation_domains():
-    return db.session.scalars(db.session.query(Domain.domain)).all()
+    return db.session.scalars(select(Domain.domain)).all()
 
 
 def dao_count_organisations_with_live_services():
@@ -305,3 +307,14 @@ def dao_remove_letter_branding_from_organisation_pool(organisation_id, letter_br
     organisation.letter_branding_pool.remove(letter_branding)
 
     return letter_branding
+
+
+def dao_get_all_organisations_with_specific_letter_branding_in_their_pool(letter_branding_id):
+    return (
+        db.session.query(Organisation)
+        .join(Organisation.letter_branding_pool)
+        .filter(
+            LetterBranding.id == letter_branding_id,
+        )
+        .all()
+    )

@@ -101,6 +101,23 @@ reason = "results also include Spryng, see test_scheduled_tasks_nl.py"
 twin = ["tests/app/celery/test_scheduled_tasks_nl.py::test_generate_sms_delivery_stats"]
 
 [[test]]
+nodeid = "tests/app/celery/test_scheduled_tasks.py::test_switch_current_sms_provider_on_slow_delivery"
+reason = "NL decides on the 4 minute band only, with a threshold of 0.15 (ADR upstream-divergences 0090)"
+counterpart = [
+    "tests/app/celery/test_scheduled_tasks_nl.py::test_switch_current_sms_provider_on_slow_delivery_decides_on_the_four_minute_band",
+]
+
+[[test]]
+nodeid = "tests/app/celery/test_scheduled_tasks.py::test_switch_current_sms_provider_on_slow_delivery_altered_weights"
+reason = "NL's weights differ, so the twin sets upstream's weights first"
+twin = ["tests/app/celery/test_scheduled_tasks_nl.py::test_switch_current_sms_provider_on_slow_delivery_altered_weights"]
+
+[[test]]
+nodeid = "tests/app/celery/test_scheduled_tasks.py::test_switch_current_sms_provider_on_slow_delivery_scaled_weights"
+reason = "NL's weights differ, so the twin sets upstream's weights first"
+twin = ["tests/app/celery/test_scheduled_tasks_nl.py::test_switch_current_sms_provider_on_slow_delivery_scaled_weights"]
+
+[[test]]
 nodeid = "tests/app/celery/test_scheduled_tasks.py::test_zendesk_new_email_branding_report"
 reason = "Zendesk change"
 
@@ -202,6 +219,11 @@ xfail = true
 nodeid = "tests/app/dao/test_provider_details_dao.py::test_adjust_provider_priority_back_to_resting_points_updates_all_providers"
 reason = "Spryng implementation breaks MMG tests"
 xfail = true
+
+[[test]]
+nodeid = "tests/app/dao/test_provider_details_dao.py::test_get_sms_providers_for_update_returns_nothing_if_recent_updates"
+reason = "MMG is inactive in NL, so a recent update of it does not stop the SMS providers from being adjusted"
+twin = ["tests/app/dao/test_provider_details_dao_nl.py::test_get_sms_providers_for_update_returns_nothing_if_recent_updates"]
 
 [[test]]
 nodeid = "tests/app/dao/test_provider_details_dao.py::test_reduce_sms_provider_priority_adjusts_provider_priorities"
@@ -415,6 +437,11 @@ reason = "Dutch phone number implementation breaks this test"
 [[test]]
 nodeid = "tests/app/notifications/test_validators.py::test_validate_and_format_recipient_normalises_numbers"
 reason = "Dutch phone number implementation breaks this test"
+
+[[test]]
+nodeid = "tests/app/notifications/test_validators.py::test_validate_and_format_recipient_succeeds_when_not_block_ofcom_protected_block"
+reason = "The UK number in national format is not valid in NL"
+twin = ["tests/app/notifications/test_validators_nl.py::test_validate_and_format_recipient_succeeds_when_not_block_ofcom_protected_block"]
 
 [[test]]
 nodeid = "tests/app/organisation/test_rest.py::test_notify_org_users_of_request_to_go_live"
@@ -666,6 +693,36 @@ twin = ["tests/app/v2/notifications/test_post_notifications_nl.py::test_post_ema
 nodeid = "tests/app/v2/notifications/test_post_notifications.py::test_post_email_notification_response_has_sanitised_content_info_for_emails_only[sms-recipient_dict1-False]"
 reason = "Dutch phone number implementation breaks this test"
 twin = ["tests/app/v2/notifications/test_post_notifications_nl.py::test_post_email_notification_response_has_sanitised_content_info_for_emails_only"]
+
+[[test]]
+nodeid = "tests/app/v2/notifications/test_post_notifications.py::test_post_notification_allows_simulated_recipients_with_team_key[False-sms-recipient_data4]"
+reason = "The simulated UK numbers are international in NL"
+twin = ["tests/app/v2/notifications/test_post_notifications_nl.py::test_post_notification_allows_simulated_recipients_with_team_key"]
+
+[[test]]
+nodeid = "tests/app/v2/notifications/test_post_notifications.py::test_post_notification_allows_simulated_recipients_with_team_key[False-sms-recipient_data5]"
+reason = "The simulated UK numbers are international in NL"
+twin = ["tests/app/v2/notifications/test_post_notifications_nl.py::test_post_notification_allows_simulated_recipients_with_team_key"]
+
+[[test]]
+nodeid = "tests/app/v2/notifications/test_post_notifications.py::test_post_notification_allows_simulated_recipients_with_team_key[False-sms-recipient_data6]"
+reason = "The simulated UK numbers are international in NL"
+twin = ["tests/app/v2/notifications/test_post_notifications_nl.py::test_post_notification_allows_simulated_recipients_with_team_key"]
+
+[[test]]
+nodeid = "tests/app/v2/notifications/test_post_notifications.py::test_post_notification_allows_simulated_recipients_with_team_key[True-sms-recipient_data4]"
+reason = "The simulated UK numbers are international in NL"
+twin = ["tests/app/v2/notifications/test_post_notifications_nl.py::test_post_notification_allows_simulated_recipients_with_team_key"]
+
+[[test]]
+nodeid = "tests/app/v2/notifications/test_post_notifications.py::test_post_notification_allows_simulated_recipients_with_team_key[True-sms-recipient_data5]"
+reason = "The simulated UK numbers are international in NL"
+twin = ["tests/app/v2/notifications/test_post_notifications_nl.py::test_post_notification_allows_simulated_recipients_with_team_key"]
+
+[[test]]
+nodeid = "tests/app/v2/notifications/test_post_notifications.py::test_post_notification_allows_simulated_recipients_with_team_key[True-sms-recipient_data6]"
+reason = "The simulated UK numbers are international in NL"
+twin = ["tests/app/v2/notifications/test_post_notifications_nl.py::test_post_notification_allows_simulated_recipients_with_team_key"]
 
 [[test]]
 nodeid = "tests/app/v2/notifications/test_post_notifications.py::test_post_sms_notification_returns_201_if_allowed_to_send_to_uk_landlines"

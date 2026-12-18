@@ -33,7 +33,7 @@ from app.messagebox.constants import (
     TECHNICAL_FAILURE_NO_RESULT,
 )
 from app.messagebox.failures_nl import fail_messagebox_notification
-from app.otel_metrics.messagebox_nl import record_envelope_fetch_parse_failure
+from app.metrics.messagebox_nl import record_envelope_fetch_parse_failure
 
 MESSAGEBOX_STATUS_DELIVERED = "10"
 MESSAGEBOX_STATUS_FAILED = "20"

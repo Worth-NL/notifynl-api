@@ -11,10 +11,10 @@ from app.clients.messagebox.ebms_adapter import get_messagebox_responses
 from app.config import TaskNamesNL
 from app.constants import NOTIFICATION_PENDING
 from app.dao import notifications_dao
+from app.metrics.notification import record_deliver_duration
 from app.notifications.notifications_ses_callback import (
     check_and_queue_callback_task,
 )
-from app.otel_metrics.notification import record_deliver_duration
 
 
 @notify_celery.task(

@@ -21,6 +21,7 @@ from notifications_utils.template import (
 from sqlalchemy import (
     CheckConstraint,
     Index,
+    PrimaryKeyConstraint,
     String,
     UniqueConstraint,
     and_,
@@ -355,6 +356,7 @@ class LetterBranding(db.Model):
     created_by_id = db.Column(UUID(as_uuid=True), db.ForeignKey("users.id"), nullable=True)
     updated_at = db.Column(db.DateTime, nullable=True, onupdate=datetime.datetime.utcnow)
     updated_by_id = db.Column(UUID(as_uuid=True), db.ForeignKey("users.id"), nullable=True)
+    active = db.Column(db.Boolean, nullable=False, default=True)
 
     def serialize(self) -> SerializedLetterBranding:
         return SerializedLetterBranding(
@@ -416,7 +418,7 @@ class OrganisationUserPermissions(db.Model):
 
     id = db.Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     created_at = db.Column(db.DateTime, index=False, unique=False, nullable=False, default=datetime.datetime.utcnow)
-    organisation_id = db.Column(UUID(as_uuid=True), db.ForeignKey("organisation.id"), index=True)
+    organisation_id = db.Column(UUID(as_uuid=True), db.ForeignKey("organisation.id"), index=True, nullable=False)
     organisation = db.relationship("Organisation")
 
     user_id = db.Column(UUID(as_uuid=True), db.ForeignKey("users.id"), index=True, nullable=False)
@@ -1014,6 +1016,48 @@ class ApiKey(db.Model, Versioned):
         if secret:
             self._secret = signing.encode(str(secret))
 
+    def last_used(self):
+        last_usage_for_key = (
+            ApiKeyUsage.query.filter(ApiKeyUsage.api_key_id == self.id).order_by(ApiKeyUsage.usage_hour.desc())
+        ).first()
+
+        if not last_usage_for_key:
+            return None
+
+        return last_usage_for_key.usage_hour
+
+    def originally_created_by(self):
+        first_history_entry = (
+            ApiKeyHistory.query.filter(
+                ApiKeyHistory.id == self.id,
+                ApiKeyHistory.version == 1,
+            )
+        ).first()
+
+        if first_history_entry:
+            return first_history_entry.created_by_id
+
+        return self.created_by_id
+
+
+class ApiKeyHistory(db.Model):
+    __tablename__ = "api_keys_history"
+    __table_args__ = {"extend_existing": True}
+
+
+class ApiKeyUsage(db.Model):
+    __tablename__ = "api_key_usage"
+
+    service_id = db.Column(UUID(as_uuid=True), db.ForeignKey("services.id"), nullable=False)
+    api_key_id = db.Column(UUID(as_uuid=True), db.ForeignKey("api_keys.id"), nullable=False)
+    usage_hour = db.Column(db.DateTime, nullable=False)
+    endpoint = db.Column(db.String, nullable=False)
+
+    __table_args__ = (
+        PrimaryKeyConstraint("service_id", "api_key_id", "usage_hour", "endpoint"),
+        CheckConstraint("date_trunc('hour', usage_hour) = usage_hour", name="ck_api_key_usage_usage_hour"),
+    )
+
 
 class KeyTypes(db.Model):
     __tablename__ = "key_types"
@@ -1488,7 +1532,7 @@ class Job(db.Model):
     original_file_name = db.Column(db.String, nullable=False)
     service_id = db.Column(UUID(as_uuid=True), db.ForeignKey("services.id"), index=True, unique=False, nullable=False)
     service = db.relationship("Service", backref=db.backref("jobs", lazy="dynamic"))
-    template_id = db.Column(UUID(as_uuid=True), db.ForeignKey("templates.id"), index=True, unique=False)
+    template_id = db.Column(UUID(as_uuid=True), db.ForeignKey("templates.id"), index=True, unique=False, nullable=False)
     template = db.relationship("Template", backref=db.backref("jobs", lazy="dynamic"))
     template_version = db.Column(db.Integer, nullable=False)
     created_at = db.Column(db.DateTime, index=False, unique=False, nullable=False, default=datetime.datetime.utcnow)
@@ -1599,9 +1643,9 @@ class Notification(db.Model):
     job_id = db.Column(UUID(as_uuid=True), db.ForeignKey("jobs.id"), index=True, unique=False)
     job = db.relationship("Job", backref=db.backref("notifications", lazy="dynamic"))
     job_row_number = db.Column(db.Integer, nullable=True)
-    service_id = db.Column(UUID(as_uuid=True), db.ForeignKey("services.id"), unique=False)
+    service_id = db.Column(UUID(as_uuid=True), db.ForeignKey("services.id"), unique=False, nullable=False)
     service = db.relationship("Service")
-    template_id = db.Column(UUID(as_uuid=True), index=True, unique=False)
+    template_id = db.Column(UUID(as_uuid=True), index=True, unique=False, nullable=False)
     template_version = db.Column(db.Integer, nullable=False)
     template = db.relationship("TemplateHistory")
     api_key_id = db.Column(UUID(as_uuid=True), db.ForeignKey("api_keys.id"), unique=False)
@@ -2181,7 +2225,7 @@ class InvitedUser(db.Model):
     email_address = db.Column(db.String(255), nullable=False)
     user_id = db.Column(UUID(as_uuid=True), db.ForeignKey("users.id"), index=True, nullable=False)
     from_user = db.relationship("User")
-    service_id = db.Column(UUID(as_uuid=True), db.ForeignKey("services.id"), index=True, unique=False)
+    service_id = db.Column(UUID(as_uuid=True), db.ForeignKey("services.id"), index=True, unique=False, nullable=False)
     service = db.relationship("Service")
     created_at = db.Column(db.DateTime, index=False, unique=False, nullable=False, default=datetime.datetime.utcnow)
     status = db.Column(
@@ -2326,7 +2370,7 @@ class InboundSmsHistory(db.Model):
     __tablename__ = "inbound_sms_history"
     id = db.Column(UUID(as_uuid=True), primary_key=True)
     created_at = db.Column(db.DateTime, unique=False, nullable=False)
-    service_id = db.Column(UUID(as_uuid=True), db.ForeignKey("services.id"), index=True, unique=False)
+    service_id = db.Column(UUID(as_uuid=True), db.ForeignKey("services.id"), index=True, unique=False, nullable=False)
     service = db.relationship("Service")
     notify_number = db.Column(db.String, nullable=False)
     provider_date = db.Column(db.DateTime)
@@ -2501,6 +2545,45 @@ class FactNotificationStatus(db.Model):
         ("st_dep_ft_notification_status_service_id_template_id", ("service_id", "template_id"), ("dependencies",)),
         (
             "st_dep_ft_notification_status_job_id_template_id_ntfcn_type",
+            ("job_id", "template_id", "notification_type"),
+            ("dependencies",),
+        ),
+    )
+
+
+class FactNotificationStatusLive(db.Model):
+    __tablename__ = "ft_notification_status_live"
+
+    bst_date = db.Column(db.Date, index=True, primary_key=True, nullable=False)
+    template_id = db.Column(UUID(as_uuid=True), primary_key=True, index=True, nullable=False)
+    service_id = db.Column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        index=True,
+        nullable=False,
+    )
+    job_id = db.Column(UUID(as_uuid=True), primary_key=True, index=True, nullable=False)
+    notification_type = db.Column(db.Text, primary_key=True, nullable=False)
+    key_type = db.Column(db.Text, primary_key=True, nullable=False)
+    notification_status = db.Column(db.Text, primary_key=True, nullable=False)
+    notification_count = db.Column(db.Integer(), nullable=False)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.datetime.utcnow)
+    updated_at = db.Column(db.DateTime, nullable=True, onupdate=datetime.datetime.utcnow)
+
+    __table_args__ = (
+        Index(
+            "ix_ft_notification_status_live_template_id_bst_date",
+            "template_id",
+            "bst_date",
+        ),
+    )
+
+    __extended_statistics__ = (
+        # dependencies
+        ("st_dep_ft_notif_status_live_service_id_job_id", ("service_id", "job_id"), ("dependencies",)),
+        ("st_dep_ft_notif_status_live_service_id_template_id", ("service_id", "template_id"), ("dependencies",)),
+        (
+            "st_dep_ft_notif_status_live_job_id_template_id_ntfcn_type",
             ("job_id", "template_id", "notification_type"),
             ("dependencies",),
         ),

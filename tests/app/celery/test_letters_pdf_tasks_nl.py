@@ -63,8 +63,10 @@ from tests.conftest import _with_message_group_id
 def letter_volumes_email_template_nl(notify_service):
     email_template_content = "\n".join(
         [
-            "((total_volume)) brieven (((total_sheets)) vellen) verzonden via NotifyNL komen aan in de "
-            "batch van vandaag. Dit omvat: ",
+            (
+                "((total_volume)) brieven (((total_sheets)) vellen) verzonden via NotifyNL komen aan in de "
+                "batch van vandaag. Dit omvat: "
+            ),
             "",
             "((netherlands_volume)) brieven binnen Nederland (((netherlands_sheets)) vellen).",
             "((europe_volume)) brieven naar Europa (((europe_sheets)) vellen).",

@@ -193,7 +193,7 @@ def test_a_connection_test_creates_no_notification(notify_db_session, rmock):
 
 
 def test_a_connection_test_does_not_count_towards_the_provider_metrics(rmock, mocker):
-    record = mocker.patch("app.otel_metrics.provider._request_duration.record")
+    record = mocker.patch("app.metrics.provider._request_duration.record")
     rmock.post(ENDPOINT_URL, json={})
 
     _run()

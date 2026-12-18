@@ -2,7 +2,6 @@ from datetime import UTC, datetime
 
 import sentry_sdk
 from flask import current_app, jsonify, request
-from gds_metrics import Histogram
 
 from app import api_user, authenticated_service, db, encryption, notify_celery
 from app.config import QueueNames, QueueNamesNL, TaskNamesNL
@@ -37,11 +36,6 @@ from app.v2.notifications import v2_notification_blueprint
 from app.v2.notifications.notification_schemas import post_messagebox_request
 from app.v2.utils import get_valid_json
 
-POST_NOTIFICATION_JSON_PARSE_DURATION_SECONDS = Histogram(
-    "post_notification_messagebox_json_parse_duration_seconds",
-    "Time taken to parse and validate post request json",
-)
-
 
 @v2_notification_blueprint.route(f"/{MESSAGEBOX_TYPE}", methods=["POST"])
 def post_notification_messagebox():
@@ -49,14 +43,13 @@ def post_notification_messagebox():
 
     check_service_has_permission(authenticated_service, MESSAGEBOX_TYPE)
 
-    with POST_NOTIFICATION_JSON_PARSE_DURATION_SECONDS.time():
-        request_json = get_valid_json()
-        form = validate(request_json, post_messagebox_request)
-        notification = process_messagebox_notification(
-            messagebox_data=form,
-            api_key=api_user,
-            service=authenticated_service,
-        )
+    request_json = get_valid_json()
+    form = validate(request_json, post_messagebox_request)
+    notification = process_messagebox_notification(
+        messagebox_data=form,
+        api_key=api_user,
+        service=authenticated_service,
+    )
 
     return jsonify(notification), 201
 

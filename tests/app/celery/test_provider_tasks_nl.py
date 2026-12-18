@@ -19,8 +19,8 @@ from app.constants import (
     NOTIFICATION_SENDING,
 )
 from app.exceptions import NotificationTechnicalFailureException
+from app.metrics.notification import _send_duration
 from app.models import Template
-from app.otel_metrics.notification import _send_duration
 from tests.app.db import create_notification
 
 

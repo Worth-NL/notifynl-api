@@ -2,10 +2,11 @@ import uuid
 from datetime import datetime, timedelta
 
 from sqlalchemy import func, or_
+from sqlalchemy.dialects.postgresql import insert
 
 from app import db
 from app.dao.dao_utils import autocommit, version_class
-from app.models import ApiKey
+from app.models import ApiKey, ApiKeyUsage
 
 
 @autocommit
@@ -25,9 +26,7 @@ def expire_api_key(service_id, api_key_id, created_by_id=None):
     db.session.add(api_key)
 
 
-def get_model_api_keys(service_id, id=None):
-    if id:
-        return ApiKey.query.filter_by(id=id, service_id=service_id, expiry_date=None).one()
+def get_model_api_keys(service_id):
     seven_days_ago = datetime.utcnow() - timedelta(days=7)
     return ApiKey.query.filter(
         or_(ApiKey.expiry_date == None, func.date(ApiKey.expiry_date) > seven_days_ago),  # noqa
@@ -50,3 +49,18 @@ def get_unsigned_secret(key_id):
     """
     api_key = ApiKey.query.filter_by(id=key_id, expiry_date=None).one()
     return api_key.secret
+
+
+@autocommit
+def create_api_key_hourly_usage_record_dao(service_id, api_key_id, endpoint, usage_hour):
+    statement = (
+        insert(ApiKeyUsage)
+        .values(
+            service_id=service_id,
+            api_key_id=api_key_id,
+            endpoint=endpoint,
+            usage_hour=usage_hour,
+        )
+        .on_conflict_do_nothing(index_elements=["service_id", "api_key_id", "endpoint", "usage_hour"])
+    )
+    db.session.execute(statement)

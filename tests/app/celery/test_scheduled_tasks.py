@@ -1,5 +1,5 @@
 import uuid
-from collections import namedtuple
+from collections import deque, namedtuple
 from datetime import datetime, timedelta
 from unittest import mock
 from unittest.mock import ANY, call
@@ -16,12 +16,14 @@ from notifications_utils.clients.zendesk.zendesk_client import (
     NotifyTicketType,
 )
 from notifications_utils.testing.comparisons import RestrictedAny
+from opentelemetry.metrics import Observation
 from redis.exceptions import LockError
 
 from app.celery import scheduled_tasks
 from app.celery.letters_pdf_tasks import get_pdf_for_templated_letter
 from app.celery.provider_tasks import deliver_email, deliver_sms
 from app.celery.scheduled_tasks import (
+    SMS_SLOW_DELIVERY_BANDS,
     _check_slow_text_message_delivery_reports_and_raise_error_if_needed,
     archive_pending_files,
     change_dvla_api_key,
@@ -39,6 +41,7 @@ from app.celery.scheduled_tasks import (
     delete_verify_codes,
     generate_sms_delivery_stats,
     populate_annual_billing,
+    process_notifications_replication_slot_changes,
     replay_created_notifications,
     run_populate_annual_billing,
     run_scheduled_jobs,
@@ -53,7 +56,7 @@ from app.clients.letter.dvla import (
     DvlaNonRetryableException,
     DvlaThrottlingException,
 )
-from app.config import Config, QueueNames, TaskNames, TaskNamesNL
+from app.config import Config, QueueNames, TaskNames
 from app.constants import (
     JOB_STATUS_ERROR,
     JOB_STATUS_FINISHED,
@@ -66,33 +69,8 @@ from app.constants import (
 from app.dao.annual_billing_dao import set_default_free_allowance_for_service
 from app.dao.jobs_dao import dao_get_job_by_id
 from app.dao.notifications_dao import BandedSlowProviderDeliveryReport, SlowProviderDeliveryReport
-from app.dao.provider_details_dao import get_provider_details_by_identifier
 from app.dao.template_email_files_dao import dao_get_template_email_file_by_id
 from app.models import Event, InboundNumber, Notification
-from app.otel_metrics.notification import (
-    _undelivered_notification_age as notification_undelivered_notification_age_metric,
-)
-from app.otel_metrics.provider import (
-    _info as provider_info_metric,
-)
-from app.otel_metrics.provider import (
-    _priority as provider_priority_metric,
-)
-from app.otel_metrics.provider import (
-    _sms_banded_not_delivered_within as provider_sms_banded_not_delivered_within_metric,
-)
-from app.otel_metrics.provider import (
-    _sms_banded_not_delivered_within_absolute as provider_sms_banded_not_delivered_within_absolute_metric,
-)
-from app.otel_metrics.provider import (
-    _sms_banded_not_delivered_within_total as provider_sms_banded_not_delivered_within_total_metric,
-)
-from app.otel_metrics.provider import (
-    _sms_legacy_not_delivered_within as provider_sms_legacy_not_delivered_within_metric,
-)
-from app.otel_metrics.provider import (
-    _updated_at as provider_updated_at_metric,
-)
 from tests.app import load_example_csv
 from tests.app.db import (
     create_email_branding,
@@ -216,42 +194,302 @@ def test_should_update_all_scheduled_jobs_and_put_on_queue(sample_template, mock
     )
 
 
-@freeze_time("2017-05-01 14:00:00")
-def test_switch_current_sms_provider_on_slow_delivery_switches_when_one_provider_is_slow(
-    mocker,
-    restore_provider_details,
-):
-    is_slow_dict = {"mmg": False, "firetext": True}
-    mock_is_slow = mocker.patch("app.celery.scheduled_tasks.is_delivery_slow_for_providers", return_value=is_slow_dict)
-    mock_reduce = mocker.patch("app.celery.scheduled_tasks.dao_reduce_sms_provider_priority")
-    # updated_at times are older than the 10 minute window
-    get_provider_details_by_identifier("mmg").updated_at = datetime(2017, 5, 1, 13, 49)
-    get_provider_details_by_identifier("firetext").updated_at = None
-
-    switch_current_sms_provider_on_slow_delivery()
-
-    mock_is_slow.assert_called_once_with(created_within_minutes=15, delivered_within_minutes=5, threshold=0.15)
-    mock_reduce.assert_called_once_with("firetext", time_threshold=timedelta(minutes=5))
+def _expand_get_banded_result(provider_name, sr_sn_tn_seq):
+    return tuple(
+        BandedSlowProviderDeliveryReport(
+            provider=provider_name,
+            slow_ratio=slow_ratio,
+            slow_notifications=slow_notifications,
+            total_notifications=total_notifications,
+            sent_after_ago=sent_after_ago,
+            delivered_within=delivered_within,
+        )
+        for (slow_ratio, slow_notifications, total_notifications), (delivered_within, sent_after_ago) in zip(
+            sr_sn_tn_seq, sorted(SMS_SLOW_DELIVERY_BANDS.keys()), strict=True
+        )
+    )
 
 
-@freeze_time("2017-05-01 14:00:00")
-@pytest.mark.parametrize(
-    "is_slow_dict",
-    [
-        {"mmg": False, "firetext": False},
-        {"mmg": True, "firetext": True},
-    ],
+_slow_provider_bands_a = (
+    (0.6, 6, 10),
+    (0.06, 6, 100),
+    (0.8, 16, 20),
+    (0.0, 0, 0),
+    (0.5, 30, 60),
 )
-def test_switch_current_sms_provider_on_slow_delivery_does_nothing_if_no_need(
-    mocker, restore_provider_details, is_slow_dict
+_slow_provider_bands_b = (
+    (0.1, 2, 20),
+    (0.4, 10, 25),
+    (0.1, 600, 6_000),
+    (1.0, 1, 1),
+    (0.95, 9_500, 10_000),
+)
+_non_slow_provider_bands_a = (
+    (0.1, 2, 20),
+    (0.2, 5, 25),
+    (0.05, 300, 6_000),
+    (0.25, 1, 10),
+    (0.0, 0, 10_000),
+)
+_non_slow_provider_bands_b = (
+    (0.05, 6, 120),
+    (0.06, 6, 100),
+    (0.1, 16, 160),
+    (0.0, 0, 0),
+    (0.05, 3, 60),
+)
+_non_slow_provider_bands_c = (
+    (0.1, 2, 20),
+    (0.04, 1, 25),
+    (0.1, 600, 6_000),
+    (0.0, 0, 1_000),
+    (0.15, 1_500, 10_000),
+)
+
+
+@pytest.mark.parametrize(
+    "reports_dict,expected_metric_deque_contents,expected_reduce_priority_calls",
+    (
+        # this might be produced by e.g. an empty database
+        (
+            {},
+            [],
+            [],
+        ),
+        # one provider slow reduces its priority
+        (
+            {
+                "firetext": _expand_get_banded_result(
+                    "firetext",
+                    _slow_provider_bands_a,
+                ),
+                "mmg": _expand_get_banded_result(
+                    "mmg",
+                    _non_slow_provider_bands_a,
+                ),
+            },
+            [
+                Observation(pytest.approx(0.392), {"provider.name": "firetext"}),  # type: ignore[arg-type]
+                Observation(pytest.approx(0.12), {"provider.name": "mmg"}),  # type: ignore[arg-type]
+            ],
+            [call("firetext", time_threshold=timedelta(seconds=300))],
+        ),
+        # one provider slow reduces its priority (prove not reports-order sensitive)
+        (
+            {
+                "firetext": reversed(
+                    _expand_get_banded_result(
+                        "firetext",
+                        _slow_provider_bands_a,
+                    )
+                ),
+                "mmg": _expand_get_banded_result(
+                    "mmg",
+                    _non_slow_provider_bands_a,
+                ),
+            },
+            [
+                Observation(pytest.approx(0.392), {"provider.name": "firetext"}),  # type: ignore[arg-type]
+                Observation(pytest.approx(0.12), {"provider.name": "mmg"}),  # type: ignore[arg-type]
+            ],
+            [call("firetext", time_threshold=timedelta(seconds=300))],
+        ),
+        # both providers slow reduce nothing
+        (
+            {
+                "firetext": _expand_get_banded_result(
+                    "firetext",
+                    _slow_provider_bands_a,
+                ),
+                "mmg": _expand_get_banded_result(
+                    "mmg",
+                    _slow_provider_bands_b,
+                ),
+            },
+            [
+                Observation(pytest.approx(0.392), {"provider.name": "firetext"}),  # type: ignore[arg-type]
+                Observation(pytest.approx(0.51), {"provider.name": "mmg"}),  # type: ignore[arg-type]
+            ],
+            [],
+        ),
+        # neither provider slow reduce nothing
+        (
+            {
+                "firetext": _expand_get_banded_result(
+                    "firetext",
+                    _non_slow_provider_bands_b,
+                ),
+                "mmg": _expand_get_banded_result(
+                    "mmg",
+                    _non_slow_provider_bands_c,
+                ),
+            },
+            [
+                Observation(pytest.approx(0.052), {"provider.name": "firetext"}),  # type: ignore[arg-type]
+                Observation(pytest.approx(0.078), {"provider.name": "mmg"}),  # type: ignore[arg-type]
+            ],
+            [],
+        ),
+        # one of three providers slow reduces its priority
+        (
+            {
+                "firetext": _expand_get_banded_result(
+                    "firetext",
+                    _non_slow_provider_bands_b,
+                ),
+                "mmg": _expand_get_banded_result(
+                    "mmg",
+                    _non_slow_provider_bands_c,
+                ),
+                "foo": _expand_get_banded_result(
+                    "foo",
+                    _slow_provider_bands_a,
+                ),
+            },
+            [
+                Observation(pytest.approx(0.052), {"provider.name": "firetext"}),  # type: ignore[arg-type]
+                Observation(pytest.approx(0.078), {"provider.name": "mmg"}),  # type: ignore[arg-type]
+                Observation(pytest.approx(0.392), {"provider.name": "foo"}),  # type: ignore[arg-type]
+            ],
+            [call("foo", time_threshold=timedelta(seconds=300))],
+        ),
+        # two of three providers slow reduces both
+        (
+            {
+                "firetext": _expand_get_banded_result(
+                    "firetext",
+                    _slow_provider_bands_b,
+                ),
+                "mmg": _expand_get_banded_result(
+                    "mmg",
+                    _non_slow_provider_bands_c,
+                ),
+                "foo": _expand_get_banded_result(
+                    "foo",
+                    _slow_provider_bands_a,
+                ),
+            },
+            [
+                Observation(pytest.approx(0.51), {"provider.name": "firetext"}),  # type: ignore[arg-type]
+                Observation(pytest.approx(0.078), {"provider.name": "mmg"}),  # type: ignore[arg-type]
+                Observation(pytest.approx(0.392), {"provider.name": "foo"}),  # type: ignore[arg-type]
+            ],
+            [
+                call("firetext", time_threshold=timedelta(seconds=300)),
+                call("foo", time_threshold=timedelta(seconds=300)),
+            ],
+        ),
+    ),
+)
+def test_switch_current_sms_provider_on_slow_delivery(
+    reports_dict, expected_metric_deque_contents, expected_reduce_priority_calls, mocker
 ):
-    mocker.patch("app.celery.scheduled_tasks.is_delivery_slow_for_providers", return_value=is_slow_dict)
-    mock_reduce = mocker.patch("app.celery.scheduled_tasks.dao_reduce_sms_provider_priority")
-    get_provider_details_by_identifier("mmg").updated_at = datetime(2017, 5, 1, 13, 51)
+    mock_get_banded = mocker.patch(
+        "app.celery.scheduled_tasks.get_banded_slow_text_message_delivery_reports_by_provider",
+        return_value=reports_dict,
+    )
+    mock_reduce_priority = mocker.patch("app.celery.scheduled_tasks.dao_reduce_sms_provider_priority")
 
-    switch_current_sms_provider_on_slow_delivery()
+    mock_banded_not_delivered_within_weighted_metric_deque = deque()
+    mocker.patch(
+        "app.metrics.provider._sms_banded_not_delivered_within_weighted_next_observations_deque",
+        new=mock_banded_not_delivered_within_weighted_metric_deque,
+    )
 
-    assert mock_reduce.called is False
+    assert switch_current_sms_provider_on_slow_delivery() is None
+
+    assert mock_get_banded.mock_calls
+
+    assert tuple(mock_banded_not_delivered_within_weighted_metric_deque) == tuple(expected_metric_deque_contents)
+
+    assert mock_reduce_priority.mock_calls == expected_reduce_priority_calls
+
+
+def test_switch_current_sms_provider_on_slow_delivery_altered_weights(mocker):
+    mock_get_banded = mocker.patch(
+        "app.celery.scheduled_tasks.get_banded_slow_text_message_delivery_reports_by_provider",
+        return_value={
+            "firetext": _expand_get_banded_result(
+                "firetext",
+                _slow_provider_bands_a,
+            ),
+            "mmg": _expand_get_banded_result(
+                "mmg",
+                _non_slow_provider_bands_a,
+            ),
+        },
+    )
+    mock_reduce_priority = mocker.patch("app.celery.scheduled_tasks.dao_reduce_sms_provider_priority")
+
+    mock_banded_not_delivered_within_weighted_metric_deque = deque()
+    mocker.patch(
+        "app.metrics.provider._sms_banded_not_delivered_within_weighted_next_observations_deque",
+        new=mock_banded_not_delivered_within_weighted_metric_deque,
+    )
+
+    new_weights = SMS_SLOW_DELIVERY_BANDS.copy()
+    new_weights[(timedelta(seconds=120), timedelta(seconds=240))] = 0.01
+    new_weights[(timedelta(seconds=240), timedelta(seconds=480))] = 100.0
+    mocker.patch("app.celery.scheduled_tasks.SMS_SLOW_DELIVERY_BANDS", new=new_weights)
+
+    assert switch_current_sms_provider_on_slow_delivery() is None
+
+    assert mock_get_banded.mock_calls
+
+    assert tuple(mock_banded_not_delivered_within_weighted_metric_deque) == (
+        Observation(pytest.approx(0.0113387), {"provider.name": "firetext"}),
+        Observation(pytest.approx(0.2456121), {"provider.name": "mmg"}),
+    )
+
+    # surprise! opposite from what we would have got without altering the weights
+    assert mock_reduce_priority.mock_calls == [
+        call("mmg", time_threshold=timedelta(seconds=300)),
+    ]
+
+
+@pytest.mark.parametrize("scale_weights", (False, True))
+def test_switch_current_sms_provider_on_slow_delivery_scaled_weights(scale_weights, mocker):
+    mock_get_banded = mocker.patch(
+        "app.celery.scheduled_tasks.get_banded_slow_text_message_delivery_reports_by_provider",
+        return_value={
+            "firetext": _expand_get_banded_result(
+                "firetext",
+                _slow_provider_bands_a,
+            ),
+            "mmg": _expand_get_banded_result(
+                "mmg",
+                _non_slow_provider_bands_a,
+            ),
+        },
+    )
+    mock_reduce_priority = mocker.patch("app.celery.scheduled_tasks.dao_reduce_sms_provider_priority")
+
+    mock_banded_not_delivered_within_weighted_metric_deque = deque()
+    mocker.patch(
+        "app.metrics.provider._sms_banded_not_delivered_within_weighted_next_observations_deque",
+        new=mock_banded_not_delivered_within_weighted_metric_deque,
+    )
+
+    if scale_weights:
+        new_weights = {k: v * 10 for k, v in SMS_SLOW_DELIVERY_BANDS.items()}
+        mocker.patch("app.celery.scheduled_tasks.SMS_SLOW_DELIVERY_BANDS", new=new_weights)
+
+    assert switch_current_sms_provider_on_slow_delivery() is None
+
+    assert mock_get_banded.mock_calls
+
+    # same results whether we alter the weights or not because all were identically scaled
+    assert tuple(mock_banded_not_delivered_within_weighted_metric_deque) == (
+        Observation(pytest.approx(0.392), {"provider.name": "firetext"}),
+        Observation(pytest.approx(0.12), {"provider.name": "mmg"}),
+    )
+    assert mock_reduce_priority.mock_calls == [
+        call("firetext", time_threshold=timedelta(seconds=300)),
+    ]
+
+
+def _observation_key(obs):
+    return tuple(sorted(str(x) for x in obs.attributes.items())) if obs.attributes else ()
 
 
 @pytest.mark.parametrize(
@@ -268,24 +506,37 @@ def test_switch_current_sms_provider_on_slow_delivery_does_nothing_if_no_need(
     ),
 )
 def test_generate_sms_delivery_stats(slow_delivery_config_option, expect_check_slow_delivery, notify_api, mocker):
-    undelivered_notification_age_metric_set_mock = mocker.patch.object(
-        notification_undelivered_notification_age_metric, "set"
+    mock_undelivered_notification_age_metric_deque = deque()
+    mocker.patch(
+        "app.metrics.notification._undelivered_notification_age_next_observations_deque",
+        new=mock_undelivered_notification_age_metric_deque,
     )
-    sms_not_delivered_within_metric_set_mock = mocker.patch.object(
-        provider_sms_legacy_not_delivered_within_metric, "set"
+    mock_sms_not_delivered_within_metric_deque = deque()
+    mocker.patch(
+        "app.metrics.provider._sms_legacy_not_delivered_within_next_observations_deque",
+        new=mock_sms_not_delivered_within_metric_deque,
     )
-    sms_banded_not_delivered_within_metric_set_mock = mocker.patch.object(
-        provider_sms_banded_not_delivered_within_metric, "set"
+    mock_sms_banded_not_delivered_within_metric_deque = deque()
+    mocker.patch(
+        "app.metrics.provider._sms_banded_not_delivered_within_next_observations_deque",
+        new=mock_sms_banded_not_delivered_within_metric_deque,
     )
-    sms_banded_not_delivered_within_absolute_metric_set_mock = mocker.patch.object(
-        provider_sms_banded_not_delivered_within_absolute_metric, "set"
+    mock_sms_banded_not_delivered_within_absolute_metric_deque = deque()
+    mocker.patch(
+        "app.metrics.provider._sms_banded_not_delivered_within_absolute_next_observations_deque",
+        new=mock_sms_banded_not_delivered_within_absolute_metric_deque,
     )
-    sms_banded_not_delivered_within_total_metric_set_mock = mocker.patch.object(
-        provider_sms_banded_not_delivered_within_total_metric, "set"
+    mock_sms_banded_not_delivered_within_total_metric_deque = deque()
+    mocker.patch(
+        "app.metrics.provider._sms_banded_not_delivered_within_total_next_observations_deque",
+        new=mock_sms_banded_not_delivered_within_total_metric_deque,
     )
-    priority_metric_mock = mocker.patch.object(provider_priority_metric, "set")
-    updated_at_metric_mock = mocker.patch.object(provider_updated_at_metric, "set")
-    info_metric_mock = mocker.patch.object(provider_info_metric, "set")
+    mock_priority_metric_deque = deque()
+    mocker.patch("app.metrics.provider._priority_next_observations_deque", new=mock_priority_metric_deque)
+    mock_updated_at_metric_deque = deque()
+    mocker.patch("app.metrics.provider._updated_at_next_observations_deque", new=mock_updated_at_metric_deque)
+    mock_info_metric_deque = deque()
+    mocker.patch("app.metrics.provider._info_next_observations_deque", new=mock_info_metric_deque)
 
     mock_get_recent_undelivered_notification_ages = mocker.patch(
         "app.celery.scheduled_tasks.get_recent_undelivered_notification_ages",
@@ -388,13 +639,11 @@ def test_generate_sms_delivery_stats(slow_delivery_config_option, expect_check_s
         [call(slow_delivery_reports)] if expect_check_slow_delivery else []
     )
 
-    # normalizing order of following calls by sorting by sorted attribute k/v pairs
+    # normalizing order of following Observations using _observation_key
 
-    assert sorted(
-        undelivered_notification_age_metric_set_mock.mock_calls, key=lambda c: sorted(c.args[1].items())
-    ) == sorted(
+    assert sorted(mock_undelivered_notification_age_metric_deque, key=_observation_key) == sorted(
         (
-            call(
+            Observation(
                 20,
                 {
                     "key.type": "normal",
@@ -404,7 +653,7 @@ def test_generate_sms_delivery_stats(slow_delivery_config_option, expect_check_s
                     "le": 20.0,
                 },
             ),
-            call(
+            Observation(
                 10,
                 {
                     "key.type": "normal",
@@ -414,7 +663,7 @@ def test_generate_sms_delivery_stats(slow_delivery_config_option, expect_check_s
                     "le": 20.0,
                 },
             ),
-            call(
+            Observation(
                 0,
                 {
                     "key.type": "normal",
@@ -424,7 +673,7 @@ def test_generate_sms_delivery_stats(slow_delivery_config_option, expect_check_s
                     "le": 20.0,
                 },
             ),
-            call(
+            Observation(
                 21,
                 {
                     "key.type": "normal",
@@ -434,7 +683,7 @@ def test_generate_sms_delivery_stats(slow_delivery_config_option, expect_check_s
                     "le": 30.0,
                 },
             ),
-            call(
+            Observation(
                 11,
                 {
                     "key.type": "normal",
@@ -444,7 +693,7 @@ def test_generate_sms_delivery_stats(slow_delivery_config_option, expect_check_s
                     "le": 30.0,
                 },
             ),
-            call(
+            Observation(
                 1,
                 {
                     "key.type": "normal",
@@ -454,7 +703,7 @@ def test_generate_sms_delivery_stats(slow_delivery_config_option, expect_check_s
                     "le": 30.0,
                 },
             ),
-            call(
+            Observation(
                 22,
                 {
                     "key.type": "normal",
@@ -464,7 +713,7 @@ def test_generate_sms_delivery_stats(slow_delivery_config_option, expect_check_s
                     "le": 40.0,
                 },
             ),
-            call(
+            Observation(
                 12,
                 {
                     "key.type": "normal",
@@ -474,7 +723,7 @@ def test_generate_sms_delivery_stats(slow_delivery_config_option, expect_check_s
                     "le": 40.0,
                 },
             ),
-            call(
+            Observation(
                 2,
                 {
                     "key.type": "normal",
@@ -484,7 +733,7 @@ def test_generate_sms_delivery_stats(slow_delivery_config_option, expect_check_s
                     "le": 40.0,
                 },
             ),
-            call(
+            Observation(
                 6,
                 {
                     "key.type": "test",
@@ -494,7 +743,7 @@ def test_generate_sms_delivery_stats(slow_delivery_config_option, expect_check_s
                     "le": 20.0,
                 },
             ),
-            call(
+            Observation(
                 5,
                 {
                     "key.type": "test",
@@ -504,7 +753,7 @@ def test_generate_sms_delivery_stats(slow_delivery_config_option, expect_check_s
                     "le": 30.0,
                 },
             ),
-            call(
+            Observation(
                 4,
                 {
                     "key.type": "test",
@@ -515,28 +764,24 @@ def test_generate_sms_delivery_stats(slow_delivery_config_option, expect_check_s
                 },
             ),
         ),
-        key=lambda c: sorted(c.args[1].items()),
+        key=_observation_key,
     )
 
-    assert sorted(
-        sms_not_delivered_within_metric_set_mock.mock_calls, key=lambda c: sorted(c.args[1].items())
-    ) == sorted(
+    assert sorted(mock_sms_not_delivered_within_metric_deque, key=_observation_key) == sorted(
         (
-            call(0.4, {"provider.name": "mmg", "time_window.evaluation": 900, "time_window.delivery": 60}),
-            call(0.8, {"provider.name": "firetext", "time_window.evaluation": 900, "time_window.delivery": 60}),
-            call(0.4, {"provider.name": "mmg", "time_window.evaluation": 900, "time_window.delivery": 300}),
-            call(0.8, {"provider.name": "firetext", "time_window.evaluation": 900, "time_window.delivery": 300}),
-            call(0.4, {"provider.name": "mmg", "time_window.evaluation": 900, "time_window.delivery": 600}),
-            call(0.8, {"provider.name": "firetext", "time_window.evaluation": 900, "time_window.delivery": 600}),
+            Observation(0.4, {"provider.name": "mmg", "time_window.evaluation": 900, "time_window.delivery": 60}),
+            Observation(0.8, {"provider.name": "firetext", "time_window.evaluation": 900, "time_window.delivery": 60}),
+            Observation(0.4, {"provider.name": "mmg", "time_window.evaluation": 900, "time_window.delivery": 300}),
+            Observation(0.8, {"provider.name": "firetext", "time_window.evaluation": 900, "time_window.delivery": 300}),
+            Observation(0.4, {"provider.name": "mmg", "time_window.evaluation": 900, "time_window.delivery": 600}),
+            Observation(0.8, {"provider.name": "firetext", "time_window.evaluation": 900, "time_window.delivery": 600}),
         ),
-        key=lambda c: sorted(c.args[1].items()),
+        key=_observation_key,
     )
 
-    assert sorted(
-        sms_banded_not_delivered_within_metric_set_mock.mock_calls, key=lambda c: sorted(c.args[1].items())
-    ) == sorted(
+    assert sorted(mock_sms_banded_not_delivered_within_metric_deque, key=_observation_key) == sorted(
         (
-            call(
+            Observation(
                 0.8,
                 {
                     "provider.name": "firetext",
@@ -545,7 +790,7 @@ def test_generate_sms_delivery_stats(slow_delivery_config_option, expect_check_s
                     "time_window.delay": 60.0,
                 },
             ),
-            call(
+            Observation(
                 0.85,
                 {
                     "provider.name": "firetext",
@@ -554,7 +799,7 @@ def test_generate_sms_delivery_stats(slow_delivery_config_option, expect_check_s
                     "time_window.delay": 120.0,
                 },
             ),
-            call(
+            Observation(
                 0.4,
                 {
                     "provider.name": "mmg",
@@ -563,7 +808,7 @@ def test_generate_sms_delivery_stats(slow_delivery_config_option, expect_check_s
                     "time_window.delay": 60.0,
                 },
             ),
-            call(
+            Observation(
                 0.45,
                 {
                     "provider.name": "mmg",
@@ -573,14 +818,12 @@ def test_generate_sms_delivery_stats(slow_delivery_config_option, expect_check_s
                 },
             ),
         ),
-        key=lambda c: sorted(c.args[1].items()),
+        key=_observation_key,
     )
 
-    assert sorted(
-        sms_banded_not_delivered_within_absolute_metric_set_mock.mock_calls, key=lambda c: sorted(c.args[1].items())
-    ) == sorted(
+    assert sorted(mock_sms_banded_not_delivered_within_absolute_metric_deque, key=_observation_key) == sorted(
         (
-            call(
+            Observation(
                 80,
                 {
                     "provider.name": "firetext",
@@ -589,7 +832,7 @@ def test_generate_sms_delivery_stats(slow_delivery_config_option, expect_check_s
                     "time_window.delay": 60.0,
                 },
             ),
-            call(
+            Observation(
                 85,
                 {
                     "provider.name": "firetext",
@@ -598,7 +841,7 @@ def test_generate_sms_delivery_stats(slow_delivery_config_option, expect_check_s
                     "time_window.delay": 120.0,
                 },
             ),
-            call(
+            Observation(
                 40,
                 {
                     "provider.name": "mmg",
@@ -607,7 +850,7 @@ def test_generate_sms_delivery_stats(slow_delivery_config_option, expect_check_s
                     "time_window.delay": 60.0,
                 },
             ),
-            call(
+            Observation(
                 45,
                 {
                     "provider.name": "mmg",
@@ -617,14 +860,12 @@ def test_generate_sms_delivery_stats(slow_delivery_config_option, expect_check_s
                 },
             ),
         ),
-        key=lambda c: sorted(c.args[1].items()),
+        key=_observation_key,
     )
 
-    assert sorted(
-        sms_banded_not_delivered_within_total_metric_set_mock.mock_calls, key=lambda c: sorted(c.args[1].items())
-    ) == sorted(
+    assert sorted(mock_sms_banded_not_delivered_within_total_metric_deque, key=_observation_key) == sorted(
         (
-            call(
+            Observation(
                 100,
                 {
                     "provider.name": "firetext",
@@ -633,7 +874,7 @@ def test_generate_sms_delivery_stats(slow_delivery_config_option, expect_check_s
                     "time_window.delay": 60.0,
                 },
             ),
-            call(
+            Observation(
                 100,
                 {
                     "provider.name": "firetext",
@@ -642,7 +883,7 @@ def test_generate_sms_delivery_stats(slow_delivery_config_option, expect_check_s
                     "time_window.delay": 120.0,
                 },
             ),
-            call(
+            Observation(
                 100,
                 {
                     "provider.name": "mmg",
@@ -651,7 +892,7 @@ def test_generate_sms_delivery_stats(slow_delivery_config_option, expect_check_s
                     "time_window.delay": 60.0,
                 },
             ),
-            call(
+            Observation(
                 100,
                 {
                     "provider.name": "mmg",
@@ -661,28 +902,28 @@ def test_generate_sms_delivery_stats(slow_delivery_config_option, expect_check_s
                 },
             ),
         ),
-        key=lambda c: sorted(c.args[1].items()),
+        key=_observation_key,
     )
 
-    assert sorted(priority_metric_mock.mock_calls, key=lambda c: sorted(c.args[1].items())) == sorted(
+    assert sorted(mock_priority_metric_deque, key=_observation_key) == sorted(
         (
-            call(0, {"provider.name": "firetext"}),
-            call(100, {"provider.name": "mmg"}),
+            Observation(0, {"provider.name": "firetext"}),
+            Observation(100, {"provider.name": "mmg"}),
         ),
-        key=lambda c: sorted(c.args[1].items()),
+        key=_observation_key,
     )
 
-    assert sorted(updated_at_metric_mock.mock_calls, key=lambda c: sorted(c.args[1].items())) == sorted(
+    assert sorted(mock_updated_at_metric_deque, key=_observation_key) == sorted(
         (
-            call(RestrictedAny(lambda x: x < datetime.utcnow().timestamp()), {"provider.name": "firetext"}),
-            call(RestrictedAny(lambda x: x < datetime.utcnow().timestamp()), {"provider.name": "mmg"}),
+            Observation(RestrictedAny(lambda x: x < datetime.utcnow().timestamp()), {"provider.name": "firetext"}),
+            Observation(RestrictedAny(lambda x: x < datetime.utcnow().timestamp()), {"provider.name": "mmg"}),
         ),
-        key=lambda c: sorted(c.args[1].items()),
+        key=_observation_key,
     )
 
-    assert sorted(info_metric_mock.mock_calls, key=lambda c: sorted(c.args[1].items())) == sorted(
+    assert sorted(mock_info_metric_deque, key=_observation_key) == sorted(
         (
-            call(
+            Observation(
                 1,
                 {
                     "provider.name": "firetext",
@@ -691,7 +932,7 @@ def test_generate_sms_delivery_stats(slow_delivery_config_option, expect_check_s
                     "notification.type": "sms",
                 },
             ),
-            call(
+            Observation(
                 1,
                 {
                     "provider.name": "mmg",
@@ -701,7 +942,7 @@ def test_generate_sms_delivery_stats(slow_delivery_config_option, expect_check_s
                 },
             ),
         ),
-        key=lambda c: sorted(c.args[1].items()),
+        key=_observation_key,
     )
 
 
@@ -991,13 +1232,13 @@ def test_check_if_letters_still_pending_virus_check_restarts_scan_for_stuck_lett
     create_notification(
         template=sample_letter_template,
         status=NOTIFICATION_PENDING_VIRUS_CHECK,
-        created_at=datetime.utcnow() - timedelta(minutes=10, seconds=1),
+        created_at=datetime.utcnow() - timedelta(minutes=15, seconds=1),
         reference="one",
     )
     create_notification(
         template=sample_letter_template,
         status=NOTIFICATION_PENDING_VIRUS_CHECK,
-        created_at=datetime.utcnow() - timedelta(minutes=9, seconds=59),
+        created_at=datetime.utcnow() - timedelta(minutes=14, seconds=59),
         reference="still has time to send",
     )
     create_notification(
@@ -1006,7 +1247,7 @@ def test_check_if_letters_still_pending_virus_check_restarts_scan_for_stuck_lett
         created_at=datetime.utcnow() - timedelta(minutes=30, seconds=1),
         reference="too old for us to bother with",
     )
-    expected_filename = "NOTIFY.ONE.D.2.C.20190530134959.PDF"
+    expected_filename = "NOTIFY.ONE.D.2.C.20190530134459.PDF"
 
     check_if_letters_still_pending_virus_check()
 
@@ -1049,7 +1290,7 @@ def test_check_if_letters_still_pending_virus_check_raises_zendesk_if_files_cant
     notification_1 = create_notification(
         template=sample_letter_template,
         status=NOTIFICATION_PENDING_VIRUS_CHECK,
-        created_at=datetime.utcnow() - timedelta(seconds=601),
+        created_at=datetime.utcnow() - timedelta(seconds=901),
         reference="one",
     )
     notification_2 = create_notification(
@@ -1064,7 +1305,7 @@ def test_check_if_letters_still_pending_virus_check_raises_zendesk_if_files_cant
     assert mock_file_exists.call_count == 2
     mock_file_exists.assert_has_calls(
         [
-            call("test-letters-scan", "NOTIFY.ONE.D.2.C.20190530134959.PDF"),
+            call("test-letters-scan", "NOTIFY.ONE.D.2.C.20190530134459.PDF"),
             call("test-letters-scan", "NOTIFY.TWO.D.2.C.20190530134320.PDF"),
         ],
         any_order=True,
@@ -1103,7 +1344,7 @@ def test_check_if_letters_still_pending_virus_check_with_letters_both_missing_fr
     notification_1 = create_notification(
         template=sample_letter_template,
         status=NOTIFICATION_PENDING_VIRUS_CHECK,
-        created_at=datetime.utcnow() - timedelta(seconds=601),
+        created_at=datetime.utcnow() - timedelta(seconds=901),
         reference="one",
     )
     notification_2 = create_notification(
@@ -1118,7 +1359,7 @@ def test_check_if_letters_still_pending_virus_check_with_letters_both_missing_fr
     assert mock_file_exists.call_count == 2
     mock_file_exists.assert_has_calls(
         [
-            call("test-letters-scan", "NOTIFY.ONE.D.2.C.20260530134959.PDF"),
+            call("test-letters-scan", "NOTIFY.ONE.D.2.C.20260530134459.PDF"),
             call("test-letters-scan", "NOTIFY.TWO.D.2.C.20260530134320.PDF"),
         ],
         any_order=True,
@@ -1126,7 +1367,7 @@ def test_check_if_letters_still_pending_virus_check_with_letters_both_missing_fr
 
     mock_celery.assert_called_once_with(
         name=TaskNames.SCAN_FILE,
-        kwargs={"filename": "NOTIFY.ONE.D.2.C.20260530134959.PDF"},
+        kwargs={"filename": "NOTIFY.ONE.D.2.C.20260530134459.PDF"},
         queue=QueueNames.ANTIVIRUS,
         MessageGroupId=str(sample_letter_template.service_id),
     )
@@ -1169,16 +1410,16 @@ def test_check_if_letters_still_pending_virus_check_nightly_when_all_letters_can
     create_notification(
         template=sample_letter_template,
         status=NOTIFICATION_PENDING_VIRUS_CHECK,
-        created_at=datetime.utcnow() - timedelta(minutes=10, seconds=1),
+        created_at=datetime.utcnow() - timedelta(minutes=15, seconds=1),
         reference="one",
     )
     create_notification(
         template=sample_letter_template,
         status=NOTIFICATION_PENDING_VIRUS_CHECK,
-        created_at=datetime.utcnow() - timedelta(minutes=9, seconds=59),
+        created_at=datetime.utcnow() - timedelta(minutes=14, seconds=59),
         reference="still has time to send",
     )
-    expected_filename = "NOTIFY.ONE.D.2.C.20260530134959.PDF"
+    expected_filename = "NOTIFY.ONE.D.2.C.20260530134459.PDF"
 
     check_if_letters_still_pending_virus_check_nightly()
 
@@ -1262,7 +1503,7 @@ def test_check_if_letters_still_pending_virus_check_nightly_warns_about_letters_
     notification_1 = create_notification(
         template=sample_letter_template,
         status=NOTIFICATION_PENDING_VIRUS_CHECK,
-        created_at=datetime.utcnow() - timedelta(seconds=601),
+        created_at=datetime.utcnow() - timedelta(seconds=901),
         reference="one",
     )
     # notification_2 is returned first from dao function, so is the file not found
@@ -1278,7 +1519,7 @@ def test_check_if_letters_still_pending_virus_check_nightly_warns_about_letters_
     assert mock_file_exists.call_count == 2
     mock_file_exists.assert_has_calls(
         [
-            call("test-letters-scan", "NOTIFY.ONE.D.2.C.20260530134959.PDF"),
+            call("test-letters-scan", "NOTIFY.ONE.D.2.C.20260530134459.PDF"),
             call("test-letters-scan", "NOTIFY.TWO.D.2.C.20260530134320.PDF"),
         ],
         any_order=True,
@@ -1286,7 +1527,7 @@ def test_check_if_letters_still_pending_virus_check_nightly_warns_about_letters_
 
     mock_celery.assert_called_once_with(
         name=TaskNames.SCAN_FILE,
-        kwargs={"filename": "NOTIFY.ONE.D.2.C.20260530134959.PDF"},
+        kwargs={"filename": "NOTIFY.ONE.D.2.C.20260530134459.PDF"},
         queue=QueueNames.ANTIVIRUS,
         MessageGroupId=str(sample_letter_template.service_id),
     )
@@ -1356,7 +1597,7 @@ def test_check_if_letters_still_pending_virus_check_nightly_with_both_types_of_z
         notify_task_type="notify_task_letters_pending_scan",
     )
     normalized_ticket_message = " ".join(mock_create_ticket.call_args.kwargs["message"].split())
-    assert "1 precompiled letters have been pending-virus-check for over 10 minutes" in normalized_ticket_message
+    assert "1 precompiled letters have been pending-virus-check for over 15 minutes" in normalized_ticket_message
     assert "1 precompiled letters have been pending-virus-check for over 3 days" in normalized_ticket_message
     assert f"{(str(notification_1.id), notification_1.reference)}" in normalized_ticket_message
     assert f"{(str(notification_2.id), notification_2.reference)}" in normalized_ticket_message
@@ -1364,52 +1605,6 @@ def test_check_if_letters_still_pending_virus_check_nightly_with_both_types_of_z
     assert "We couldn't find them in the scan bucket" in normalized_ticket_message
 
     mock_send_ticket_to_zendesk.assert_called_once()
-
-
-@freeze_time("2019-05-30 14:00:00")
-def test_check_if_letters_still_pending_virus_check_restarts_scan_for_stuck_letter_attachments(
-    mocker, sample_letter_template
-):
-    # generate_letter_pdf_filename is mocked out here (rather than exercised for real) to
-    # sidestep the unrelated postage-resolution issue the two tests above are skipped for -
-    # this test is only exercising the new ad-hoc-attachments branch, not that lookup.
-    mocker.patch("app.celery.scheduled_tasks.generate_letter_pdf_filename", return_value="LETTER.PDF")
-    mocker.patch("app.aws.s3.file_exists", return_value=False)
-    mock_create_ticket = mocker.spy(NotifySupportTicket, "__init__")
-    mock_celery = mocker.patch("app.celery.scheduled_tasks.notify_celery.send_task")
-    mocker.patch("app.celery.scheduled_tasks.zendesk_client.send_ticket_to_zendesk", autospec=True)
-
-    stuck_with_attachments = create_notification(
-        template=sample_letter_template,
-        status=NOTIFICATION_PENDING_VIRUS_CHECK,
-        created_at=datetime.utcnow() - timedelta(minutes=10, seconds=1),
-        reference="has-attachments",
-    )
-    stuck_without_attachments = create_notification(
-        template=sample_letter_template,
-        status=NOTIFICATION_PENDING_VIRUS_CHECK,
-        created_at=datetime.utcnow() - timedelta(minutes=10, seconds=1),
-        reference="no-attachments",
-    )
-
-    def fake_get_letter_attachment_keys(notification_id):
-        if str(notification_id) == str(stuck_with_attachments.id):
-            return [f"{notification_id}/attachment-1.pdf"]
-        return []
-
-    mocker.patch("app.celery.scheduled_tasks.get_letter_attachment_keys", side_effect=fake_get_letter_attachment_keys)
-
-    check_if_letters_still_pending_virus_check()
-
-    mock_celery.assert_called_once_with(
-        name=TaskNamesNL.SCAN_LETTER_ATTACHMENTS,
-        kwargs={"notification_id": str(stuck_with_attachments.id)},
-        queue=QueueNames.ANTIVIRUS,
-    )
-    # the notification with no ad-hoc attachments still falls through to the Zendesk alert,
-    # not an auto-retry - only stuck_with_attachments.id got a SCAN_LETTER_ATTACHMENTS redispatch
-    assert mock_create_ticket.called is True
-    assert str(stuck_without_attachments.id) in mock_create_ticket.call_args.kwargs["message"]
 
 
 @freeze_time("2019-05-30 14:00:00")
@@ -2250,3 +2445,11 @@ def test_run_populate_annual_billing_uses_correct_year(mocker, notify_api):
     run_populate_annual_billing()
 
     populate_annual_billing.assert_called_once_with(year=2021, missing_services_only=True)
+
+
+def test_should_process_notifications_replication_slot_changes_task(notify_db_session, mocker):
+    mocker.patch("app.celery.scheduled_tasks.dao_process_notifications_replication_slot_changes")
+
+    process_notifications_replication_slot_changes()
+
+    scheduled_tasks.dao_process_notifications_replication_slot_changes.assert_called_once_with()

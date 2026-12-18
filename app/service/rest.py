@@ -150,6 +150,7 @@ from app.one_click_unsubscribe.rest import create_unsubscribe_request_reports_su
 from app.schema_validation import validate
 from app.schemas import (
     api_key_schema,
+    create_api_key_schema,
     detailed_service_schema,
     email_data_request_schema,
     notification_with_template_schema,
@@ -164,7 +165,7 @@ from app.service.send_notification import (
     send_pdf_letter_notification,
 )
 from app.service.send_pdf_letter_schema import send_pdf_letter_request
-from app.service.sender import send_notification_to_service_users
+from app.service.sender import notify_user_if_manage_settings_permission_granted, send_notification_to_service_users
 from app.service.service_contact_list_schema import (
     create_service_contact_list_schema,
 )
@@ -357,7 +358,7 @@ def update_service(service_id):
 @service_blueprint.route("/<uuid:service_id>/api-key", methods=["POST"])
 def create_api_key(service_id=None):
     fetched_service = dao_fetch_service_by_id(service_id=service_id)
-    valid_api_key = api_key_schema.load(request.get_json())
+    valid_api_key = create_api_key_schema.load(request.get_json())
     valid_api_key.service = fetched_service
     save_model_api_key(valid_api_key)
     unsigned_api_key = get_unsigned_secret(valid_api_key.id)
@@ -373,15 +374,9 @@ def revoke_api_key(service_id, api_key_id):
 
 
 @service_blueprint.route("/<uuid:service_id>/api-keys", methods=["GET"])
-@service_blueprint.route("/<uuid:service_id>/api-keys/<uuid:key_id>", methods=["GET"])
-def get_api_keys(service_id, key_id=None):
-    dao_fetch_service_by_id(service_id=service_id)
-
+def get_api_keys(service_id):
     try:
-        if key_id:
-            api_keys = [get_model_api_keys(service_id=service_id, id=key_id)]
-        else:
-            api_keys = get_model_api_keys(service_id=service_id)
+        api_keys = get_model_api_keys(service_id=service_id)
     except NoResultFound as e:
         error = f"API key not found for id: {service_id}"
         raise InvalidRequest(error, status_code=404) from e
@@ -413,6 +408,14 @@ def add_user_to_service(service_id, user_id):
     folder_permissions = data.get("folder_permissions", [])
 
     dao_add_user_to_service(service, user, permissions, folder_permissions)
+
+    notify_user_if_manage_settings_permission_granted(
+        service=service,
+        user=user,
+        old_permissions=[],
+        new_permissions=[p["permission"] for p in data["permissions"]],
+    )
+
     data = service_schema.dump(service)
     return jsonify(data=data), 201
 
@@ -1500,6 +1503,12 @@ def update_service_join_request_by_id(service_id: uuid.UUID, request_id: uuid.UU
             requester_email_address=requester_user.email_address,
             template=dao_get_template_by_id(current_app.config["SERVICE_JOIN_REQUEST_APPROVED_TEMPLATE_ID"]),
             personalisation=create_personalisation(requester_user.name, approver_user.name, service.name, service.id),
+        )
+        notify_user_if_manage_settings_permission_granted(
+            service=service,
+            user=requester_user,
+            old_permissions=[],
+            new_permissions=data.get("permissions"),
         )
 
         dao_cancel_pending_service_join_requests(requester_user.id, approver_user.id, service.id)

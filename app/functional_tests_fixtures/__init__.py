@@ -76,7 +76,7 @@ from app.models import (
     ServiceSmsSender,
     User,
 )
-from app.schemas import api_key_schema, template_schema
+from app.schemas import create_api_key_schema, template_schema
 from app.serialised_models import (
     SerialisedAPIKeyCollection,
     SerialisedProviders,
@@ -569,7 +569,7 @@ def _create_db_objects(
         "NOTIFY_API_URL": current_app.config["API_HOST_NAME"],
         "API_KEY": f"{function_tests_test_key_name}-{service.id}-{api_key_test_key.secret}",
         "API_SENDING_KEY": f"{function_tests_live_key_name}-{service.id}-{api_key_live_key.secret}",
-        "INBOUND_SMS_QUERY_KEY": f"{function_tests_test_key_name}-{service.id}-{api_key_test_key.secret}",
+        "INBOUND_SMS_QUERY_KEY": f"{function_tests_live_key_name}-{service.id}-{api_key_live_key.secret}",
     }
 
     performance_env_var_dict = {
@@ -737,7 +737,7 @@ def _create_api_key(name, service_id, user_id, key_type="normal"):
     request = {"created_by": user_id, "key_type": key_type, "name": name}
 
     fetched_service = dao_fetch_service_by_id(service_id=service_id)
-    valid_api_key = api_key_schema.load(request)
+    valid_api_key = create_api_key_schema.load(request)
     valid_api_key.service = fetched_service
     save_model_api_key(valid_api_key)
 

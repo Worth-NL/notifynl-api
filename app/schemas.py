@@ -533,16 +533,35 @@ class TemplateEmailFilesSchema(BaseSchema):
         model = models.TemplateEmailFile
 
 
-class ApiKeySchema(BaseSchema):
+class CreateApiKeySchema(BaseSchema):
     created_by = field_for(models.ApiKey, "created_by", required=True)
     key_type = field_for(models.ApiKey, "key_type", required=True)
     expiry_date = FlexibleDateTime()
     created_at = FlexibleDateTime()
     updated_at = FlexibleDateTime()
+    last_used = fields.Method("get_last_used", allow_none=True)
+
+    def get_last_used(self, api_key):
+        last_used = api_key.last_used()
+        if last_used is None:
+            return None
+        return api_key.last_used().strftime(DATETIME_FORMAT_NO_TIMEZONE)
 
     class Meta(BaseSchema.Meta):
         model = models.ApiKey
         exclude = ("service", "_secret")
+
+
+class ApiKeySchema(CreateApiKeySchema):
+    # No idea why Marshmallow needs this one field redefining
+    key_type = field_for(models.ApiKey, "key_type", required=True)
+
+    # Override created_by when serialising keys in order to get the user
+    # who originally created the key, not the one who revoked it
+    created_by = fields.Method("get_originally_created_by", allow_none=False)
+
+    def get_originally_created_by(self, api_key):
+        return api_key.originally_created_by()
 
 
 class JobSchema(BaseSchema):
@@ -852,6 +871,7 @@ detailed_service_schema = DetailedServiceSchema()
 template_schema = TemplateSchema()
 template_email_files_schema = TemplateEmailFilesSchema()
 api_key_schema = ApiKeySchema()
+create_api_key_schema = CreateApiKeySchema()
 job_schema = JobSchema()
 notification_schema = NotificationModelSchema()
 notification_with_template_schema = NotificationWithTemplateSchema()

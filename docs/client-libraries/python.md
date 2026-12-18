@@ -13,10 +13,7 @@ Geef altijd de NotifyNL API-URL mee als `base_url`, anders gaat het verkeer naar
 ```python
 from notifications_python_client.notifications import NotificationsAPIClient
 
-client = NotificationsAPIClient(
-    api_key="jouw-api-sleutel",
-    base_url="https://api.notifynl.nl"
-)
+client = NotificationsAPIClient(api_key="jouw-api-sleutel", base_url="https://api.notifynl.nl")
 ```
 
 ## SMS versturen
@@ -25,11 +22,11 @@ client = NotificationsAPIClient(
 response = client.send_sms_notification(
     phone_number="+31612345678",
     template_id="jouw-template-id",
-    personalisation={          # optioneel
+    personalisation={  # optioneel
         "naam": "Jan"
     },
-    reference="jouw-referentie",   # optioneel
-    sms_sender_id="jouw-sender-id" # optioneel
+    reference="jouw-referentie",  # optioneel
+    sms_sender_id="jouw-sender-id",  # optioneel
 )
 ```
 
@@ -39,11 +36,11 @@ response = client.send_sms_notification(
 response = client.send_email_notification(
     email_address="ontvanger@voorbeeld.nl",
     template_id="jouw-template-id",
-    personalisation={           # optioneel
+    personalisation={  # optioneel
         "naam": "Jan"
     },
     reference="jouw-referentie",  # optioneel
-    email_reply_to_id="reply-to-id"  # optioneel
+    email_reply_to_id="reply-to-id",  # optioneel
 )
 ```
 
@@ -58,8 +55,8 @@ response = client.get_notification_by_id("notificatie-id")
 ```python
 response = client.get_all_notifications(
     template_type="sms",  # optioneel: "sms", "email" of "letter"
-    status="delivered",   # optioneel
-    reference="jouw-referentie"  # optioneel
+    status="delivered",  # optioneel
+    reference="jouw-referentie",  # optioneel
 )
 ```
 
@@ -70,8 +67,5 @@ response = client.get_all_notifications(
 response = client.get_all_templates(template_type="sms")  # optioneel filter
 
 # Specifiek template met preview
-response = client.post_template_preview(
-    template_id="jouw-template-id",
-    personalisation={"naam": "Jan"}
-)
+response = client.post_template_preview(template_id="jouw-template-id", personalisation={"naam": "Jan"})
 ```
