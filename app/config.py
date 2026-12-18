@@ -1028,9 +1028,19 @@ class ConfigNL(Config):
         "broker_connection_retry_on_startup": True,
     }
 
+    # Celery replaces a pool process whose resident memory has passed this many KiB once its current task is done, so
+    # a slowly growing worker recycles before its container hits the memory limit and is OOMKilled mid-task. Only the
+    # pool processes are replaced, not the main worker process. No limit unless the deployment sets it.
+    CELERY_RECYCLE_ON_MEMORY = (
+        {"worker_max_memory_per_child": int(os.environ["CELERYD_WORKER_MAX_MEMORY_PER_CHILD"])}
+        if os.getenv("CELERYD_WORKER_MAX_MEMORY_PER_CHILD")
+        else {}
+    )
+
     CELERY = {
         **Config.CELERY,
         **CELERY_FAIL_FAST_ON_BROKER_LOSS,
+        **CELERY_RECYCLE_ON_MEMORY,
         "broker_transport_options": BROKER_TRANSPORT_OPTIONS,
         "beat_schedule": BEAT_SCHEDULE,
         "imports": CELERY_IMPORTS,
