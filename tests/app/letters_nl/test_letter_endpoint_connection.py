@@ -1,4 +1,5 @@
 import base64
+import gzip
 import json
 import socket
 import time
@@ -175,10 +176,29 @@ def test_the_letter_is_sent_like_a_real_letter_but_with_the_test_id_and_a_shorte
         "notificationId": CONNECTION_TEST_ID,
         "callbackUrl": CALLBACK_URL,
     }
-    assert len(request.json()["reference"]) == 16
     assert request.headers["X-Api-Key"] == "secret-key"
     assert request.headers["Idempotency-Key"] == CONNECTION_TEST_ID
     assert request.timeout == (5, 15)
+
+
+def test_the_reference_is_a_gzipped_base64_zgw_notification_like_omc_sends(rmock):
+    rmock.post(ENDPOINT_URL, json={"id": "job-123"})
+
+    _run()
+
+    reference = rmock.last_request.json()["reference"]
+    assert json.loads(gzip.decompress(base64.b64decode(reference, validate=True))) == {
+        "Notification": {
+            "actie": "create",
+            "kanaal": "zaken",
+            "resource": "status",
+            "kenmerken": {"verantwoordelijkeOrganisatie": "notifynl-verbindingstest"},
+        },
+        "CaseId": CONNECTION_TEST_ID,
+        "PartyId": "00000000-0000-0000-0000-000000000000",
+    }
+    # e.g. Rotterdam's print endpoint wants 50 to 8092 characters
+    assert 50 <= len(reference) <= 8092
 
 
 def test_a_connection_test_creates_no_notification(notify_db_session, rmock):

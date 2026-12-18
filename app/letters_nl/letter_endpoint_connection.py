@@ -7,6 +7,7 @@ Only platform admins can start a test: it presents NotifyNL's client certificate
 """
 
 import base64
+import gzip
 import html
 import json
 from collections.abc import Callable
@@ -23,7 +24,7 @@ from flask import current_app
 from redis.exceptions import LockError, RedisError
 from urllib3.exceptions import MaxRetryError, NameResolutionError
 
-from app import create_random_identifier, encryption, redis_store
+from app import encryption, redis_store
 from app.clients.letter import (
     Letter,
     LetterClientException,
@@ -54,6 +55,9 @@ MAX_BODY_READ = 64 * 1024
 MAX_BODY_SHOWN = 10 * 1024
 REDACTED = "[verborgen]"
 TEST_LETTER_PDF = Path(__file__).with_name("connection_test.pdf")
+# who the test letter's reference names as responsible organisation, where a real one names the case's
+TEST_LETTER_RESPONSIBLE_ORGANISATION = "notifynl-verbindingstest"
+NO_PARTY_ID = "00000000-0000-0000-0000-000000000000"
 
 STATE_QUEUED = "queued"
 STATE_RUNNING = "running"
@@ -407,7 +411,7 @@ def _run_connection_test(organisation_id, test_id: str, encrypted_settings: str,
         )
         letter = Letter(
             notification_id=test_id,
-            reference=create_random_identifier(),
+            reference=_test_letter_reference(test_id),
             organisation_id=str(organisation_id),
             pdf=TEST_LETTER_PDF.read_bytes(),
             postage="netherlands",
@@ -446,6 +450,25 @@ def _run_connection_test(organisation_id, test_id: str, encrypted_settings: str,
             "connection_test_status_code": result.get("status_code"),
         },
     )
+
+
+def _test_letter_reference(test_id: str) -> str:
+    """
+    A reference shaped like the ones OMC gives its letters: a ZGW notification with the case and party it is about,
+    as gzipped, base64-encoded JSON. Some print endpoints check it, e.g. Rotterdam's needs a CaseId, a PartyId and a
+    verantwoordelijkeOrganisatie. The case is the test, so the endpoint's logs can be matched to it.
+    """
+    reference = {
+        "Notification": {
+            "actie": "create",
+            "kanaal": "zaken",
+            "resource": "status",
+            "kenmerken": {"verantwoordelijkeOrganisatie": TEST_LETTER_RESPONSIBLE_ORGANISATION},
+        },
+        "CaseId": test_id,
+        "PartyId": NO_PARTY_ID,
+    }
+    return base64.b64encode(gzip.compress(json.dumps(reference).encode(), mtime=0)).decode("ascii")
 
 
 def _finished_result(
